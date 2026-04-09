@@ -1,0 +1,291 @@
+---
+title: "Object"
+description: "JavaScript object creation and property access."
+---
+
+`Object` is the base type for all JavaScript objects. It provides property access, prototype manipulation, and internal field storage for embedding native data.
+
+---
+
+## Creating objects
+
+```rust
+impl Object {
+    /// Creates an empty object (equivalent to `{}`).
+    pub fn new<'s>(scope: &PinScope<'s, '_>) -> Local<'s, Object>;
+
+    /// Creates an object with a given prototype and initial properties.
+    /// Similar to Object.create(prototype, {name: {value: v}, ...}).
+    /// All properties are enumerable, configurable, and writable.
+    pub fn with_prototype_and_properties<'s>(
+        scope: &PinScope<'s, '_>,
+        prototype_or_null: Local<'s, Value>,
+        names: &[Local<Name>],
+        values: &[Local<Value>],
+    ) -> Local<'s, Object>;
+}
+```
+
+```rust
+let obj = Object::new(&scope);
+
+// With prototype and initial properties
+let proto = v8::null(&scope);
+let key = v8::String::new(&scope, "x").unwrap().into();
+let val = v8::Number::new(&scope, 42.0).into();
+let obj2 = Object::with_prototype_and_properties(&scope, proto, &[key], &[val]);
+```
+
+---
+
+## Property access
+
+### `get`
+
+```rust
+impl Object {
+    pub fn get<'s>(
+        &self,
+        scope: &PinScope<'s, '_>,
+        key: Local<Value>,
+    ) -> Option<Local<'s, Value>>;
+
+    pub fn get_index<'s>(
+        &self,
+        scope: &PinScope<'s, '_>,
+        index: u32,
+    ) -> Option<Local<'s, Value>>;
+}
+```
+
+### `set`
+
+```rust
+impl Object {
+    /// Returns Some(true) on success, None if an exception was thrown.
+    pub fn set(
+        &self,
+        scope: &PinScope<'_, '_>,
+        key: Local<Value>,
+        value: Local<Value>,
+    ) -> Option<bool>;
+
+    pub fn set_index(
+        &self,
+        scope: &PinScope<'_, '_>,
+        index: u32,
+        value: Local<Value>,
+    ) -> Option<bool>;
+}
+```
+
+### `delete`
+
+```rust
+impl Object {
+    pub fn delete(
+        &self,
+        scope: &PinScope<'_, '_>,
+        key: Local<Value>,
+    ) -> Option<bool>;
+
+    pub fn delete_index(
+        &self,
+        scope: &PinScope<'_, '_>,
+        index: u32,
+    ) -> Option<bool>;
+}
+```
+
+### `has`
+
+```rust
+impl Object {
+    /// Corresponds to the `in` operator.
+    pub fn has(
+        &self,
+        scope: &PinScope<'_, '_>,
+        key: Local<Value>,
+    ) -> Option<bool>;
+
+    pub fn has_index(
+        &self,
+        scope: &PinScope<'_, '_>,
+        index: u32,
+    ) -> Option<bool>;
+
+    /// hasOwnProperty — does not traverse the prototype chain.
+    pub fn has_own_property(
+        &self,
+        scope: &PinScope<'_, '_>,
+        key: Local<Name>,
+    ) -> Option<bool>;
+}
+```
+
+---
+
+## Defining properties
+
+```rust
+impl Object {
+    /// Creates a configurable/writable/enumerable data property.
+    /// Faster than define_own_property for simple cases.
+    pub fn create_data_property(
+        &self,
+        scope: &PinScope<'_, '_>,
+        key: Local<Name>,
+        value: Local<Value>,
+    ) -> Option<bool>;
+
+    /// Full property definition with attribute control.
+    pub fn define_own_property(
+        &self,
+        scope: &PinScope<'_, '_>,
+        key: Local<Name>,
+        value: Local<Value>,
+        attr: PropertyAttribute,
+    ) -> Option<bool>;
+
+    /// Define using a PropertyDescriptor (getter/setter support).
+    pub fn define_property(
+        &self,
+        scope: &PinScope<'_, '_>,
+        key: Local<Name>,
+        descriptor: &PropertyDescriptor,
+    ) -> Option<bool>;
+}
+```
+
+---
+
+## Enumerating properties
+
+```rust
+impl Object {
+    pub fn get_property_names<'s>(
+        &self,
+        scope: &PinScope<'s, '_>,
+        args: GetPropertyNamesArgs,
+    ) -> Option<Local<'s, Array>>;
+
+    pub fn get_own_property_names<'s>(
+        &self,
+        scope: &PinScope<'s, '_>,
+        filter: PropertyFilter,
+        key_conversion: KeyConversionMode,
+    ) -> Option<Local<'s, Array>>;
+}
+```
+
+---
+
+## Prototype chain
+
+```rust
+impl Object {
+    /// Returns the prototype (or null) as a Value.
+    pub fn get_prototype(&self) -> Local<'_, Value>;
+
+    pub fn set_prototype(
+        &self,
+        scope: &PinScope<'_, '_>,
+        prototype: Local<Value>,
+    ) -> Option<bool>;
+}
+```
+
+---
+
+## Internal fields
+
+Internal fields are opaque slots for embedding native data, set up via `ObjectTemplate`. They are indexed by integer and are not visible to JavaScript.
+
+```rust
+impl Object {
+    /// Number of internal field slots on this object.
+    pub fn internal_field_count(&self) -> usize;
+
+    /// Retrieve the Data at the given index.
+    pub fn get_internal_field<'s>(
+        &self,
+        scope: &PinScope<'s, '_>,
+        index: usize,
+    ) -> Option<Local<'s, Data>>;
+
+    /// Store a Data value at the given index.
+    pub fn set_internal_field(&self, index: usize, data: Local<Data>);
+}
+```
+
+<Warning>
+Accessing an internal field index that is out of bounds will panic. Always check `internal_field_count` first.
+</Warning>
+
+---
+
+## Private properties
+
+Private properties are keyed by a `Private` handle and are not accessible from JavaScript.
+
+```rust
+impl Object {
+    pub fn get_private<'s>(
+        &self,
+        scope: &PinScope<'s, '_>,
+        key: Local<Private>,
+    ) -> Option<Local<'s, Value>>;
+
+    pub fn set_private(
+        &self,
+        scope: &PinScope<'_, '_>,
+        key: Local<Private>,
+        value: Local<Value>,
+    ) -> Option<bool>;
+
+    pub fn delete_private(
+        &self,
+        scope: &PinScope<'_, '_>,
+        key: Local<Private>,
+    ) -> Option<bool>;
+
+    pub fn has_private(
+        &self,
+        scope: &PinScope<'_, '_>,
+        key: Local<Private>,
+    ) -> Option<bool>;
+}
+```
+
+---
+
+## Miscellaneous
+
+```rust
+impl Object {
+    /// Returns the constructor name (the name of the function used as constructor).
+    pub fn get_constructor_name(&self) -> Local<'_, String>;
+
+    /// The creation context of this object.
+    pub fn get_creation_context<'s>(&self) -> Option<Local<'s, Context>>;
+
+    /// A non-zero unique integer identifying this object.
+    pub fn get_identity_hash(&self) -> NonZeroI32;
+}
+```
+
+---
+
+## Example: property round-trip
+
+```rust
+let obj = Object::new(&scope);
+
+let key = v8::String::new(&scope, "answer").unwrap();
+let val = v8::Number::new(&scope, 42.0);
+
+obj.set(&scope, key.into(), val.into());
+
+let result = obj.get(&scope, key.into()).unwrap();
+assert!(result.is_number());
+```

@@ -1,0 +1,316 @@
+---
+title: "Primitives"
+description: "Primitive value types: String, Number, Boolean, Integer, BigInt, Symbol."
+---
+
+rusty_v8 exposes dedicated Rust types for each JavaScript primitive. All constructors take a scope and return a `Local<'s, T>`.
+
+---
+
+## `String`
+
+`v8::String` represents a JavaScript string. It stores data internally in either one-byte (Latin-1) or two-byte (UTF-16) form.
+
+### Constructors
+
+```rust
+impl String {
+    /// Create from a Rust &str (UTF-8). Returns None if length > MAX_LENGTH.
+    pub fn new<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        value: &str,
+    ) -> Option<Local<'s, String>>;
+
+    /// Create from raw UTF-8 bytes.
+    pub fn new_from_utf8<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        buffer: &[u8],
+        new_type: NewStringType,
+    ) -> Option<Local<'s, String>>;
+
+    /// Create from Latin-1 bytes.
+    pub fn new_from_one_byte<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        buffer: &[u8],
+        new_type: NewStringType,
+    ) -> Option<Local<'s, String>>;
+
+    /// Create from UTF-16 (two-byte) data.
+    pub fn new_from_two_byte<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        buffer: &[u16],
+        new_type: NewStringType,
+    ) -> Option<Local<'s, String>>;
+
+    /// Create an empty string.
+    pub fn empty<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, String>;
+}
+```
+
+`NewStringType` controls whether the string is internalized (deduplicated in V8's string table):
+
+```rust
+pub enum NewStringType {
+    Normal,
+    Internalized,
+}
+```
+
+### Length
+
+```rust
+impl String {
+    /// Number of UTF-16 code units (not bytes, not Unicode scalar values).
+    pub fn length(&self) -> usize;
+
+    /// Number of bytes in the UTF-8 representation.
+    pub fn utf8_length(&self, scope: &Isolate) -> usize;
+}
+```
+
+### Writing / converting
+
+```rust
+impl String {
+    /// Write as UTF-8 into a &mut [u8] buffer. Returns number of bytes written.
+    pub fn write_utf8_v2(
+        &self,
+        scope: &Isolate,
+        buffer: &mut [u8],
+        flags: WriteFlags,
+        processed_characters_return: Option<&mut usize>,
+    ) -> usize;
+
+    /// Write as UTF-16 into a &mut [u16] buffer.
+    pub fn write_v2(
+        &self,
+        scope: &Isolate,
+        offset: u32,
+        buffer: &mut [u16],
+        flags: WriteFlags,
+    );
+
+    /// Write as Latin-1 into a &mut [u8] buffer.
+    pub fn write_one_byte_v2(
+        &self,
+        scope: &Isolate,
+        offset: u32,
+        buffer: &mut [u8],
+        flags: WriteFlags,
+    );
+
+    /// Convenience: convert to a Rust String (replaces invalid UTF-8).
+    pub fn to_rust_string_lossy(&self, scope: &Isolate) -> std::string::String;
+}
+```
+
+```rust
+let s = v8::String::new(&scope, "hello").unwrap();
+let rust_str = s.to_rust_string_lossy(&scope);
+assert_eq!(rust_str, "hello");
+```
+
+### Write flags
+
+```rust
+pub struct WriteFlags: i32 {
+    const kNullTerminate       = /* ... */;
+    const kReplaceInvalidUtf8  = /* ... */;
+}
+```
+
+### External strings
+
+```rust
+impl String {
+    /// Zero-copy: create from a &'static [u8] (must be ASCII/Latin-1).
+    pub fn new_external_onebyte_static<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        buffer: &'static [u8],
+    ) -> Option<Local<'s, String>>;
+
+    /// Zero-copy: create from a &'static [u16].
+    pub fn new_external_twobyte_static<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        buffer: &'static [u16],
+    ) -> Option<Local<'s, String>>;
+
+    /// Zero-copy: create from owned bytes (V8 takes ownership, frees on GC).
+    pub fn new_external_onebyte<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        buffer: Box<[u8]>,
+    ) -> Option<Local<'s, String>>;
+}
+```
+
+<Tip>
+Use `new_external_onebyte_static` for string literals — it avoids a copy by letting V8 point directly into your binary's rodata.
+</Tip>
+
+---
+
+## `Number`
+
+```rust
+impl Number {
+    pub fn new<'s>(scope: &PinScope<'s, '_, ()>, value: f64) -> Local<'s, Number>;
+
+    pub fn value(&self) -> f64;
+}
+```
+
+```rust
+let n = v8::Number::new(&scope, 3.14);
+assert_eq!(n.value(), 3.14);
+```
+
+---
+
+## `Integer`
+
+`Integer` is a subtype of `Number` for integral values. V8 represents small integers as SMIs (tagged pointers) for performance.
+
+```rust
+impl Integer {
+    pub fn new<'s>(scope: &PinScope<'s, '_, ()>, value: i32) -> Local<'s, Integer>;
+
+    pub fn new_from_unsigned<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        value: u32,
+    ) -> Local<'s, Integer>;
+
+    pub fn value(&self) -> i64;
+}
+```
+
+### `Uint32` / `Int32`
+
+```rust
+impl Uint32 {
+    pub fn value(&self) -> u32;
+}
+
+impl Int32 {
+    pub fn value(&self) -> i32;
+}
+```
+
+---
+
+## `Boolean`
+
+```rust
+impl Boolean {
+    pub fn new<'s, R>(scope: &R, value: bool) -> Local<'s, Boolean>
+    where
+        R: AsRef<Isolate>;
+}
+```
+
+`Boolean` has no `value()` method — use `Value::is_true()` / `Value::is_false()` or `Value::boolean_value()`.
+
+### `null` and `undefined`
+
+These are free functions, not methods:
+
+```rust
+pub fn null<'s, R>(scope: &R) -> Local<'s, Primitive>
+where R: AsRef<Isolate>;
+
+pub fn undefined<'s, R>(scope: &R) -> Local<'s, Primitive>
+where R: AsRef<Isolate>;
+```
+
+---
+
+## `BigInt`
+
+```rust
+impl BigInt {
+    /// Create from a signed 64-bit integer.
+    pub fn new_from_i64<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        value: i64,
+    ) -> Local<'s, BigInt>;
+
+    /// Create from an unsigned 64-bit integer.
+    pub fn new_from_u64<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        value: u64,
+    ) -> Local<'s, BigInt>;
+
+    /// Create from an array of 64-bit words (arbitrary precision).
+    /// Result = (-1)^sign_bit * sum(words[i] * (2^64)^i)
+    pub fn new_from_words<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        sign_bit: bool,
+        words: &[u64],
+    ) -> Option<Local<'s, BigInt>>;
+
+    /// Returns (value, lossless). lossless = false if truncated or negative.
+    pub fn u64_value(&self) -> (u64, bool);
+
+    /// Returns (value, lossless). lossless = false if truncated or wrapped.
+    pub fn i64_value(&self) -> (i64, bool);
+
+    /// Number of 64-bit words needed for to_words_array.
+    pub fn word_count(&self) -> usize;
+
+    /// Decompose into (sign_bit, words). words is truncated if too small.
+    pub fn to_words_array<'a>(&self, words: &'a mut [u64]) -> (bool, &'a mut [u64]);
+}
+```
+
+```rust
+let big = v8::BigInt::new_from_i64(&scope, -42_i64);
+let (val, lossless) = big.i64_value();
+assert!(lossless);
+assert_eq!(val, -42);
+```
+
+---
+
+## `Symbol`
+
+```rust
+impl Symbol {
+    /// Create a new unique symbol. description may be None.
+    pub fn new<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        description: Option<Local<String>>,
+    ) -> Local<'s, Symbol>;
+
+    /// Access the global symbol registry (shared with JS Symbol.for).
+    pub fn for_key<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        description: Local<String>,
+    ) -> Local<'s, Symbol>;
+
+    /// Access the API-only symbol registry (not accessible from JS).
+    pub fn for_api<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        description: Local<String>,
+    ) -> Local<'s, Symbol>;
+
+    /// Returns the description string, or undefined if none.
+    pub fn description<'s>(&self, scope: &PinScope<'s, '_, ()>) -> Local<'s, Value>;
+}
+```
+
+### Well-known symbols
+
+```rust
+impl Symbol {
+    pub fn get_iterator<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+    pub fn get_async_iterator<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+    pub fn get_has_instance<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+    pub fn get_is_concat_spreadable<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+    pub fn get_match<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+    pub fn get_replace<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+    pub fn get_search<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+    pub fn get_split<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+    pub fn get_to_primitive<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+    pub fn get_to_string_tag<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+    pub fn get_unscopables<'s>(scope: &PinScope<'s, '_, ()>) -> Local<'s, Symbol>;
+}
+```

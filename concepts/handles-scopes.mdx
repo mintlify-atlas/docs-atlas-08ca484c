@@ -1,0 +1,267 @@
+---
+title: "Handles and Scopes"
+description: "Learn how rusty_v8 tracks V8 heap objects safely using Local, Global, and Weak handles, and how HandleScope, ContextScope, EscapableHandleScope, and TryCatch control their lifetimes."
+---
+
+The V8 garbage collector can move objects in memory at any time. Handles are the mechanism that lets Rust code refer to V8 heap objects safely: instead of holding a raw pointer, you hold a handle that the GC keeps updated.
+
+---
+
+## Handle types
+
+### `Local<'s, T>`
+
+A garbage-collected handle that is **valid only within the lifetime of the `HandleScope` that created it**. The lifetime parameter `'s` is the scope lifetime — the Rust borrow checker enforces that you cannot use a `Local` after its scope exits.
+
+```rust
+pub struct Local<'s, T>(NonNull<T>, PhantomData<&'s ()>);
+```
+
+`Local` is `Copy` and is the handle type you will use in almost every operation:
+
+```rust
+// Locals are produced by most V8 API calls
+let s: v8::Local<'_, v8::String> = v8::String::new(scope, "hello").unwrap();
+let n: v8::Local<'_, v8::Number> = v8::Number::new(scope, 42.0);
+```
+
+<Note>
+  In rusty_v8, `Local` handles are **never empty**. When a V8 API can fail or return nothing, the Rust wrapper returns `Option<Local<T>>` rather than an empty handle.
+</Note>
+
+You can also construct a `Local` from any other `Handle` (including a `Global`) using `Local::new`:
+
+```rust
+// Bring a Global back into the current scope
+let local: v8::Local<'_, v8::String> = v8::Local::new(scope, &global_handle);
+```
+
+### `Global<T>`
+
+A handle that **persists beyond any particular `HandleScope`**. Use it when you need to store a V8 value across function calls or in a struct.
+
+```rust
+pub struct Global<T> {
+    data: NonNull<T>,
+    isolate_handle: IsolateHandle,
+}
+```
+
+Create a `Global` from any `Handle`:
+
+```rust
+let global: v8::Global<v8::String> = v8::Global::new(isolate, local_string);
+```
+
+Convert it back to a `Local` when you need to use it:
+
+```rust
+let local = v8::Local::new(scope, &global);
+```
+
+`Global` implements `Clone`, `Drop` (which resets the storage cell), and can be used after the originating scope has exited. It remains valid until it is dropped or the isolate is disposed.
+
+### `Weak<T>`
+
+A weak reference that **does not prevent garbage collection**. When the referenced object is collected, the handle becomes empty.
+
+```rust
+// Create a weak reference
+let weak = v8::Weak::new(isolate, local_object);
+
+// Check if the object is still alive
+if weak.is_empty() {
+    println!("Object was collected");
+}
+
+// Convert back to a Local if still alive
+if let Some(local) = weak.to_local(scope) {
+    // use local
+}
+```
+
+You can install a finalization callback that runs after the object is collected:
+
+```rust
+let weak = v8::Weak::with_finalizer(
+    isolate,
+    local_object,
+    Box::new(|isolate| {
+        println!("Object was garbage collected");
+    }),
+);
+```
+
+<Warning>
+  Finalization callbacks are called on a **best-effort basis only**. For critical resource management, use `Weak::with_guaranteed_finalizer`, which is guaranteed to run before the isolate is destroyed (but is not passed a mutable `Isolate` reference).
+</Warning>
+
+---
+
+## Scope types
+
+Scopes are stack-allocated RAII guards that define the lifetime of `Local` handles. They must be **pinned** in memory because V8 holds direct pointers to them.
+
+### `HandleScope`
+
+The foundational scope. Every `Local` handle is owned by the innermost `HandleScope` alive at the time it was created. When a `HandleScope` is dropped, all `Local` handles created within it become invalid.
+
+```rust
+pub struct HandleScope<'s, C = Context> { /* ... */ }
+```
+
+#### The pin/init pattern
+
+Because `HandleScope` is address-sensitive (V8 holds a pointer to it), you must pin it before initializing:
+
+```rust
+// Step 1: allocate storage (not yet address-sensitive)
+let scope_storage = v8::HandleScope::new(isolate);
+
+// Step 2: pin to the stack
+let mut scope_storage = std::pin::pin!(scope_storage);
+
+// Step 3: initialize (now address-sensitive, cannot be moved)
+let scope = &mut scope_storage.init();
+```
+
+This is commonly collapsed to two lines:
+
+```rust
+let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+let scope = &mut scope.init();
+```
+
+#### The `v8::scope!` macro
+
+The `scope!` macro is a shorthand that performs all three steps:
+
+```rust
+// Equivalent to the two-line form above
+v8::scope!(let scope, isolate);
+```
+
+<Note>
+  The `scope!` macro expands into statements and introduces `scope` as a variable in the current block. It cannot be used as an expression.
+</Note>
+
+### `ContextScope`
+
+Enters a `Context`, making it the active context for all JavaScript operations in the current scope. Unlike `HandleScope`, `ContextScope` is **not** address-sensitive and does not need to be pinned.
+
+```rust
+let context_scope = v8::ContextScope::new(scope, context);
+// context_scope derefs to the underlying HandleScope
+let value = v8::String::new(&context_scope, "hello").unwrap();
+```
+
+You can also use the `scope_with_context!` macro:
+
+```rust
+v8::scope_with_context!(let scope, isolate, global_context);
+```
+
+### `EscapableHandleScope`
+
+A `HandleScope` that can **promote one `Local` handle** to the outer scope. This is the correct way to return a `Local` created inside a nested scope.
+
+```rust
+let outer_value: v8::Local<'_, v8::String> = {
+    v8::escapable_handle_scope!(let inner, scope);
+    let s = v8::String::new(&inner, "escaped").unwrap();
+    // `escape` promotes `s` to the lifetime of `scope`
+    inner.escape(s)
+};
+```
+
+The `EscapableHandleScope` derefs to `PinnedRef<HandleScope>`, so all normal scope operations work on it.
+
+### `TryCatch`
+
+Catches JavaScript exceptions thrown within its scope. After calling a V8 API that might throw, check `has_caught()`:
+
+```rust
+v8::tc_scope!(let tc, scope);
+
+let result = v8::Script::compile(&tc, code, None)
+    .and_then(|script| script.run(&tc));
+
+if tc.has_caught() {
+    let exception = tc.exception().unwrap();
+    let msg = exception.to_rust_string_lossy(&tc);
+    eprintln!("JS error: {msg}");
+}
+```
+
+Key methods on a `TryCatch` scope:
+
+| Method | Description |
+|---|---|
+| `has_caught()` | Returns `true` if an exception was caught |
+| `exception()` | Returns the caught exception as `Option<Local<Value>>` |
+| `message()` | Returns the `Message` object with source location info |
+| `stack_trace()` | Returns the stack trace as `Option<Local<Value>>` |
+| `rethrow()` | Re-throws the caught exception |
+| `reset()` | Clears the caught exception |
+| `has_terminated()` | Returns `true` if execution was terminated |
+
+---
+
+## `PinScope` — the function parameter type
+
+Functions that accept a scope take `&mut v8::PinScope<'s, 'i>`, which is a type alias:
+
+```rust
+pub type PinScope<'s, 'i, C = Context> = PinnedRef<'s, HandleScope<'i, C>>;
+```
+
+- `'s` — the lifetime of the handles that can be produced from this scope
+- `'i` — the lifetime of the underlying isolate
+
+Use `PinScope` when writing functions that create or receive `Local` handles:
+
+```rust
+fn greet<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::String> {
+    v8::String::new(scope, "Hello, world!").unwrap()
+}
+```
+
+When you only need to call V8 APIs but don't produce `Local` handles, you can elide the lifetimes:
+
+```rust
+fn print_value(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<v8::Value>) {
+    println!("{}", value.to_rust_string_lossy(scope));
+}
+```
+
+---
+
+## Deref chain
+
+Scopes form a Deref chain so that you can pass a narrower scope wherever a wider one is expected:
+
+```
+PinnedRef<ContextScope>  →  PinnedRef<HandleScope>  →  Isolate
+PinnedRef<EscapableHandleScope>  →  PinnedRef<HandleScope>  →  Isolate
+```
+
+This means a `ContextScope` dereferences all the way to `Isolate`, so you can call isolate methods directly on a context scope, and you can pass a `ContextScope` to any function that accepts a `PinScope<HandleScope>`.
+
+```rust
+v8::scope!(let scope, isolate);
+let context = v8::Context::new(&scope, Default::default());
+let cs = &v8::ContextScope::new(&mut scope, context);
+
+// cs derefs to PinnedRef<HandleScope>, which derefs to Isolate
+let _handle: v8::IsolateHandle = cs.thread_safe_handle();
+```
+
+---
+
+## Other handle types
+
+| Type | Description |
+|---|---|
+| `TracedReference<T>` | A handle without a destructor, suitable for use with V8's garbage-collection tracing API (cppgc). The embedder must ensure the object is not accessed after it is reclaimed. |
+| `Eternal<T>` | A set-once handle that lives for the lifetime of the isolate. Cheaper than `Global` for truly permanent values. |
+| `SealedLocal<T>` | A `Local` received from V8 without an inherent scope. Must be "unsealed" with `scope.unseal(sealed)` to bind it to a lifetime. |

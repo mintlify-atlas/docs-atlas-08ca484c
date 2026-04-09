@@ -1,0 +1,101 @@
+---
+title: "Startup Snapshots"
+description: "Create and restore startup snapshots for faster V8 initialization."
+---
+
+V8 snapshots let you serialize a fully-initialized heap — including parsed scripts, compiled functions, and pre-populated objects — into a blob that can be restored almost instantly when creating a new Isolate. This is how Deno dramatically reduces startup time.
+
+## How snapshots work
+
+1. You create a `SnapshotCreator`, initialize a context with your desired state (e.g. built-in libraries pre-parsed and evaluated), then call `create_blob()` to serialize everything.
+2. Later, you pass the blob to `CreateParams::snapshot_blob()` when creating a new Isolate. V8 restores the heap from the snapshot instead of re-executing code.
+
+## Creating a snapshot
+
+<Steps>
+  <Step title="Create a snapshot isolate">
+    Use `Isolate::snapshot_creator` instead of `Isolate::new`. It returns an `OwnedIsolate` that is configured for snapshotting.
+
+    ```rust
+    let mut isolate = v8::Isolate::snapshot_creator(None, None);
+    ```
+  </Step>
+  <Step title="Set up a Context and pre-evaluate JavaScript">
+    ```rust
+    {
+      v8::scope!(let scope, &mut isolate);
+
+      let context = v8::Context::new(scope, Default::default());
+      let scope = &v8::ContextScope::new(scope, context);
+
+      // Pre-evaluate any JavaScript you want baked into the snapshot
+      let code = v8::String::new(scope, "globalThis.MY_CONST = 42;").unwrap();
+      v8::Script::compile(scope, code, None).unwrap().run(scope).unwrap();
+
+      // Register context as the default context in the snapshot
+      isolate.set_default_context(context);
+    }
+    ```
+  </Step>
+  <Step title="Create the blob">
+    Call `create_blob` on the `OwnedIsolate` — this consumes the isolate and returns the snapshot data.
+
+    ```rust
+    let startup_data = isolate
+      .create_blob(v8::FunctionCodeHandling::Clear)
+      .unwrap();
+
+    // startup_data implements Deref<Target=[u8]> — save the bytes
+    let snapshot_bytes: Vec<u8> = startup_data.to_vec();
+    ```
+
+    `FunctionCodeHandling::Clear` discards compiled function code (smaller blob, re-compiled on use). Use `FunctionCodeHandling::Keep` to retain it.
+  </Step>
+</Steps>
+
+## Restoring from a snapshot
+
+```rust
+// Convert the saved bytes back into a StartupData
+let startup_data = v8::StartupData::from(snapshot_bytes.as_slice());
+
+let params = v8::CreateParams::default().snapshot_blob(startup_data);
+let isolate = &mut v8::Isolate::new(params);
+
+v8::scope!(let scope, isolate);
+let context = v8::Context::new(scope, Default::default());
+let scope = &v8::ContextScope::new(scope, context);
+
+// MY_CONST is already set — no need to re-run the initialization code
+let code = v8::String::new(scope, "MY_CONST").unwrap();
+let result = v8::Script::compile(scope, code, None)
+  .unwrap()
+  .run(scope)
+  .unwrap()
+  .integer_value(scope)
+  .unwrap();
+
+assert_eq!(result, 42);
+```
+
+## FunctionCodeHandling
+
+| Value | Description |
+|-------|-------------|
+| `FunctionCodeHandling::Clear` | Discard compiled bytecode. Smaller snapshot; functions re-compile on first call. |
+| `FunctionCodeHandling::Keep` | Retain compiled bytecode. Larger snapshot; faster first call. |
+
+<Tip>
+  Use `FunctionCodeHandling::Clear` for most use cases. The snapshot primarily saves the cost of parsing and evaluating initialization scripts, not compilation.
+</Tip>
+
+## Validating a snapshot blob
+
+```rust
+let data: v8::StartupData = load_snapshot();
+assert!(data.is_valid(), "Snapshot is not valid for this V8 version");
+```
+
+<Warning>
+  Snapshot blobs are not portable across V8 versions. If you upgrade rusty_v8, you must regenerate any stored snapshots.
+</Warning>

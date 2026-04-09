@@ -1,0 +1,238 @@
+---
+title: "Module"
+description: "ES module loading, instantiation, and evaluation."
+---
+
+`Module` represents a compiled ES module. After compilation (via `script_compiler::compile_module`), a module goes through two additional steps before its exports become available:
+
+1. **Instantiate** — resolve all import specifiers recursively.
+2. **Evaluate** — run the module's top-level code.
+
+---
+
+## Module lifecycle
+
+```
+Uninstantiated
+     │
+     ▼  instantiate_module(scope, resolve_callback)
+Instantiated
+     │
+     ▼  evaluate(scope)
+Evaluated  (or Errored)
+```
+
+---
+
+## `ModuleStatus`
+
+```rust
+#[derive(Debug, PartialEq, Eq)]
+#[repr(C)]
+pub enum ModuleStatus {
+    Uninstantiated,
+    Instantiating,
+    Instantiated,
+    Evaluating,
+    Evaluated,
+    Errored,
+}
+```
+
+---
+
+## `Module` methods
+
+### Status and identity
+
+```rust
+impl Module {
+    /// Current lifecycle status.
+    pub fn get_status(&self) -> ModuleStatus;
+
+    /// Non-zero unique integer for this module.
+    pub fn get_identity_hash(&self) -> NonZeroI32;
+
+    /// Script id of the underlying source. None for synthetic modules or
+    /// modules in Errored status.
+    pub fn script_id(&self) -> Option<i32>;
+
+    pub fn is_source_text_module(&self) -> bool;
+    pub fn is_synthetic_module(&self) -> bool;
+    pub fn is_graph_async(&self) -> bool;
+}
+```
+
+### Instantiation
+
+```rust
+impl Module {
+    /// Instantiate this module and all transitive imports.
+    /// Returns None if an exception was thrown during instantiation.
+    #[must_use]
+    pub fn instantiate_module<'s, 'i>(
+        &self,
+        scope: &PinScope<'s, 'i>,
+        callback: impl MapFnTo<ResolveModuleCallback<'s>>,
+    ) -> Option<bool>;
+}
+```
+
+### Evaluation
+
+```rust
+impl Module {
+    /// Run the module's top-level code. For async modules this returns a Promise.
+    /// Returns None if an exception was thrown.
+    pub fn evaluate<'s>(&self, scope: &PinScope<'s, '_>) -> Option<Local<'s, Value>>;
+}
+```
+
+### Exports
+
+```rust
+impl Module {
+    /// Returns the module namespace object (the object you'd get from import *).
+    /// The module must be at least Instantiated.
+    pub fn get_module_namespace<'o>(&self) -> Local<'o, Value>;
+}
+```
+
+### Errors
+
+```rust
+impl Module {
+    /// Returns the exception if status == Errored.
+    pub fn get_exception<'o>(&self) -> Local<'o, Value>;
+}
+```
+
+### Import graph
+
+```rust
+impl Module {
+    /// Returns a FixedArray of ModuleRequest objects, one per import statement.
+    pub fn get_module_requests<'o>(&self) -> Local<'o, FixedArray>;
+
+    /// Converts a source byte offset to a Location.
+    pub fn source_offset_to_location(&self, offset: i32) -> Location;
+}
+```
+
+---
+
+## `ResolveModuleCallback`
+
+The callback invoked once per import specifier during `instantiate_module`. Return `None` to signal a resolution error (which will propagate as an exception).
+
+```rust
+fn my_resolve_callback<'s>(
+    context: v8::Local<'s, v8::Context>,
+    specifier: v8::Local<'s, v8::String>,
+    import_attributes: v8::Local<'s, v8::FixedArray>,
+    referrer: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    // Look up the module by specifier and return it.
+    Some(resolved_module)
+}
+```
+
+rusty_v8 converts the safe Rust function to the appropriate C ABI automatically via `MapFnTo<ResolveModuleCallback<'s>>`.
+
+<Note>
+On Windows, the callback ABI differs from other platforms due to the x64 calling convention. rusty_v8 handles this transparently — always write the callback with the safe Rust signature above.
+</Note>
+
+---
+
+## `ModuleRequest`
+
+Represents a single `import` statement in the module source.
+
+```rust
+impl ModuleRequest {
+    /// The import specifier string (e.g. `"./foo.js"`).
+    pub fn get_specifier<'s>(&self, scope: &PinScope<'s, '_>) -> Local<'s, String>;
+
+    /// Import attributes from `import ... with { type: "json" }`.
+    pub fn get_import_attributes<'s>(
+        &self,
+        scope: &PinScope<'s, '_>,
+    ) -> Local<'s, FixedArray>;
+
+    /// The byte offset of this import in the source text.
+    pub fn get_source_offset(&self) -> i32;
+}
+```
+
+---
+
+## `Location`
+
+A line/column pair produced by `Module::source_offset_to_location`.
+
+```rust
+pub struct Location([i32; 2]);
+
+impl Location {
+    pub fn get_line_number(&self) -> i32;
+    pub fn get_column_number(&self) -> i32;
+}
+```
+
+---
+
+## Synthetic modules
+
+Synthetic modules let you expose Rust-defined exports as an ES module without any source text.
+
+```rust
+impl Module {
+    pub fn create_synthetic_module<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        module_name: Local<String>,
+        export_names: &[Local<String>],
+        evaluation_steps: impl MapFnTo<SyntheticModuleEvaluationSteps<'s>>,
+    ) -> Local<'s, Module>;
+
+    /// Set the value of a named export. Only valid inside evaluation_steps.
+    pub fn set_synthetic_module_export(
+        &self,
+        scope: &PinScope<'_, '_, ()>,
+        export_name: Local<String>,
+        export_value: Local<Value>,
+    ) -> Option<bool>;
+}
+```
+
+---
+
+## Full example
+
+```rust
+fn resolve_callback<'s>(
+    _ctx: v8::Local<'s, v8::Context>,
+    specifier: v8::Local<'s, v8::String>,
+    _attrs: v8::Local<'s, v8::FixedArray>,
+    _referrer: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    // In a real embedder, look up the module by specifier.
+    None // signal error for unknown specifiers
+}
+
+// Compile
+let source_str = v8::String::new(&scope, r#"export const x = 42;"#).unwrap();
+let origin = ScriptOrigin::new(&scope, filename.into(), 0, 0, false, -1,
+                               None, false, false, true, None);
+let mut source = script_compiler::Source::new(source_str, Some(&origin));
+let module = script_compiler::compile_module(&scope, &mut source).unwrap();
+
+// Instantiate
+module.instantiate_module(&scope, resolve_callback).unwrap();
+
+// Evaluate
+let result = module.evaluate(&scope).unwrap();
+
+// Access namespace
+let ns = module.get_module_namespace();
+```

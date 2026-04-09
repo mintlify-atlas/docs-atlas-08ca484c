@@ -1,0 +1,259 @@
+---
+title: "Platform and Isolate"
+description: "Understand the two foundational building blocks of rusty_v8: the Platform, which provides threading and task scheduling, and the Isolate, which is an independent V8 virtual machine instance."
+---
+
+Every rusty_v8 program starts with two mandatory setup steps: creating a **Platform** and creating an **Isolate**. The platform handles OS-level concerns like thread pools and task scheduling; the isolate owns a complete JavaScript heap and execution environment.
+
+## Platform
+
+A `Platform` is V8's abstraction over the host operating system's threading and I/O facilities. It manages:
+
+- A background worker thread pool for JIT compilation, garbage collection, and other internal work
+- Foreground task scheduling (posting tasks back to the isolate's main thread)
+- Idle task processing
+
+V8 requires exactly one platform to be initialized before any isolate is created, and it must remain alive for the process lifetime.
+
+### Platform constructors
+
+<AccordionGroup>
+  <Accordion title="new_default_platform">
+    The standard choice for most applications. Creates a platform with a configurable background thread pool.
+
+    ```rust
+    pub fn new_default_platform(
+        thread_pool_size: u32,
+        idle_task_support: bool,
+    ) -> UniqueRef<Platform>
+    ```
+
+    - `thread_pool_size`: Number of background worker threads. Pass `0` to let V8 choose based on the number of online CPUs (capped at 16).
+    - `idle_task_support`: When `true`, the platform accepts idle tasks; the embedder is responsible for calling `Platform::run_idle_tasks` to drain them.
+
+    ```rust
+    let platform = v8::new_default_platform(0, false).make_shared();
+    ```
+
+    <Warning>
+      On modern Linux with Intel/AMD processors, V8 may use Memory Protection Keys (pkeys). This requires that **all threads which use V8 are descendants of the thread that called `V8::initialize`**. If you cannot guarantee this, use `new_unprotected_default_platform` instead.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="new_unprotected_default_platform">
+    Identical to `new_default_platform` but disables thread-isolated allocations. Use this when isolates may be created on threads that are not descendants of the initializing thread (e.g., in test harnesses or thread-pool executors).
+
+    ```rust
+    pub fn new_unprotected_default_platform(
+        thread_pool_size: u32,
+        idle_task_support: bool,
+    ) -> UniqueRef<Platform>
+    ```
+
+    ```rust
+    // Safe to use from arbitrary threads
+    let platform = v8::new_unprotected_default_platform(0, false).make_shared();
+    ```
+  </Accordion>
+
+  <Accordion title="new_single_threaded_default_platform">
+    Disables the background worker thread pool entirely. Must be paired with the `--single-threaded` V8 flag.
+
+    ```rust
+    pub fn new_single_threaded_default_platform(
+        idle_task_support: bool,
+    ) -> UniqueRef<Platform>
+    ```
+
+    ```rust
+    v8::V8::set_flags_from_string("--single-threaded");
+    let platform = v8::new_single_threaded_default_platform(false).make_shared();
+    ```
+  </Accordion>
+
+  <Accordion title="new_custom_platform">
+    Provides a hook for integrating V8's foreground task scheduling into your own event loop (e.g., tokio, async-std). Background tasks are still handled by the default thread pool.
+
+    ```rust
+    pub fn new_custom_platform(
+        thread_pool_size: u32,
+        idle_task_support: bool,
+        unprotected: bool,
+        platform_impl: impl PlatformImpl + 'static,
+    ) -> UniqueRef<Platform>
+    ```
+
+    Implement the `PlatformImpl` trait to receive foreground tasks:
+
+    ```rust
+    use v8::{PlatformImpl, Task, IdleTask};
+
+    struct MyPlatform;
+
+    impl PlatformImpl for MyPlatform {
+        fn post_task(&self, _isolate_ptr: *mut std::ffi::c_void, task: Task) {
+            // Schedule `task.run()` on the isolate's foreground thread.
+            task.run();
+        }
+
+        fn post_delayed_task(
+            &self,
+            _isolate_ptr: *mut std::ffi::c_void,
+            task: Task,
+            delay_in_seconds: f64,
+        ) {
+            // Run after the given delay.
+            task.run();
+        }
+    }
+
+    let platform = v8::new_custom_platform(0, false, false, MyPlatform).make_shared();
+    ```
+
+    <Note>
+      All `PlatformImpl` methods have default implementations that run tasks synchronously. Only override the methods you need to integrate with your event loop.
+    </Note>
+  </Accordion>
+</AccordionGroup>
+
+### Message loop helpers
+
+After creating a platform, you can pump pending tasks manually:
+
+```rust
+// Returns true if a task was executed.
+v8::Platform::pump_message_loop(&platform, &isolate, false);
+
+// Run pending idle tasks for up to N seconds.
+v8::Platform::run_idle_tasks(&platform, &isolate, 1.0);
+```
+
+---
+
+## Isolate
+
+An `Isolate` is a completely independent instance of the V8 JavaScript engine. Each isolate has:
+
+- Its own heap and garbage collector
+- Its own compiled code cache
+- No shared state with other isolates (communication happens via serialization)
+
+An isolate is single-threaded: only one thread may enter and use an isolate at a time.
+
+### CreateParams
+
+`CreateParams` configures the new isolate. The default is suitable for most use cases:
+
+```rust
+let params = v8::CreateParams::default();
+```
+
+Key builder methods on `CreateParams`:
+
+| Method | Purpose |
+|---|---|
+| `.array_buffer_allocator(alloc)` | Custom `ArrayBuffer` allocator |
+| `.snapshot_blob(data)` | Start from a pre-built V8 snapshot |
+| `.external_references(refs)` | C++ function pointers for snapshot deserialization |
+| `.counter_lookup_callback(cb)` | Statistics counter recording |
+
+```rust
+use v8::CreateParams;
+
+// With a custom ArrayBuffer allocator
+let params = CreateParams::default()
+    .array_buffer_allocator(v8::array_buffer::new_default_allocator());
+```
+
+### Creating an Isolate
+
+```rust
+let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+```
+
+`Isolate::new` returns an `OwnedIsolate`, which implements `DerefMut<Target = Isolate>` and disposes the underlying C++ isolate when dropped.
+
+---
+
+## Initialization sequence
+
+V8 must be initialized in a fixed order before any isolate can be created:
+
+<Steps>
+  <Step title="Create a Platform">
+    Construct the platform and convert it to a `SharedRef` by calling `.make_shared()`.
+
+    ```rust
+    let platform = v8::new_default_platform(0, false).make_shared();
+    ```
+  </Step>
+
+  <Step title="Initialize the Platform with V8">
+    Register the platform globally. This must happen before `V8::initialize()`.
+
+    ```rust
+    v8::V8::initialize_platform(platform);
+    ```
+  </Step>
+
+  <Step title="Initialize V8">
+    Performs one-time global setup. Must be called before creating any isolate.
+
+    ```rust
+    v8::V8::initialize();
+    ```
+  </Step>
+
+  <Step title="Create an Isolate">
+    Now you can create one or more isolates.
+
+    ```rust
+    let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+    ```
+  </Step>
+</Steps>
+
+Putting it all together:
+
+```rust
+fn main() {
+    // 1. Platform
+    let platform = v8::new_default_platform(0, false).make_shared();
+
+    // 2. Register platform
+    v8::V8::initialize_platform(platform);
+
+    // 3. Initialize V8
+    v8::V8::initialize();
+
+    // 4. Create an isolate
+    let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+
+    // ... use the isolate ...
+}
+```
+
+---
+
+## Cleanup
+
+V8 provides explicit teardown functions. In most processes you do not need to call them — the OS reclaims resources on exit. They are only necessary if you need to release V8 resources while the process is still running.
+
+<Warning>
+  `V8::dispose()` is **permanent**. V8 cannot be reinitialized in the same process after this call. All isolates must be dropped before calling it.
+</Warning>
+
+```rust
+// Drop all OwnedIsolate values first, then:
+
+unsafe {
+    v8::V8::dispose();
+}
+v8::V8::dispose_platform();
+```
+
+The teardown order mirrors initialization in reverse:
+
+1. Drop all `OwnedIsolate` values
+2. `V8::dispose()` — releases V8 engine resources
+3. `V8::dispose_platform()` — releases the platform and its thread pool

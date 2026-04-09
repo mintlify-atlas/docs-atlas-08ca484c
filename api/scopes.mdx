@@ -1,0 +1,262 @@
+---
+title: "Scopes"
+description: "Handle and context scopes for managing V8 object lifetimes."
+---
+
+Scopes are the primary mechanism for managing the lifetime of V8 heap objects. Every `Local` handle is bound to the innermost active scope, so a scope must exist before creating any handles.
+
+<Note>
+Scopes that are address-sensitive (`HandleScope`, `EscapableHandleScope`, `TryCatch`) must be pinned to the stack before use. They cannot be moved after initialization because V8 holds direct pointers to them.
+</Note>
+
+## The pin/init pattern
+
+All address-sensitive scopes follow a three-step lifecycle:
+
+1. Allocate storage (movable at this point).
+2. Pin the storage to the stack with `std::pin::pin!`.
+3. Call `.init()` to return a `PinnedRef` that implements `Deref`.
+
+```rust
+// Explicit three-step form
+let scope = HandleScope::new(&mut isolate);
+let scope = std::pin::pin!(scope);
+let mut scope = scope.init();
+
+// Collapsed two-line form
+let scope = std::pin::pin!(HandleScope::new(&mut isolate));
+let mut scope = scope.init();
+```
+
+## The `v8::scope!` macro
+
+The macro collapses all three steps and introduces a new binding in the current block:
+
+```rust
+// Expands into statements — do NOT use as an expression.
+v8::scope!(let scope, &mut isolate);
+```
+
+## Type aliases
+
+```rust
+pub type PinScope<'s, 'i, C = Context> = PinnedRef<'s, HandleScope<'i, C>>;
+pub type PinCallbackScope<'s, 'i, C = Context> = PinnedRef<'s, CallbackScope<'i, C>>;
+```
+
+`PinScope` is what most API functions accept. The `'s` lifetime is the lifetime of the scope (and therefore any `Local` handles created in it); `'i` is the lifetime of the isolate or parent scope.
+
+---
+
+## `HandleScope`
+
+```rust
+pub struct HandleScope<'s, C = Context> { /* ... */ }
+```
+
+A stack-allocated scope that owns `Local` handles. Once dropped, the GC may collect any object referenced only by handles from this scope.
+
+```rust
+// Without context
+let scope = std::pin::pin!(HandleScope::new(&mut isolate));
+let mut scope = scope.init();   // PinnedRef<'_, HandleScope<'_, ()>>
+
+// With context — requires a ContextScope first
+let ctx_scope = ContextScope::new(&mut scope, context);
+// ctx_scope derefs to PinnedRef<'_, HandleScope<'_>>
+```
+
+### Functions that accept a scope
+
+```rust
+fn foo<'s>(scope: &mut v8::PinScope<'s, '_>) {
+    let n = v8::Number::new(scope, 42.0);
+}
+
+// When returning a Local, the scope lifetime must be named:
+fn bar<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Number> {
+    v8::Number::new(scope, 1.0)
+}
+```
+
+---
+
+## `ContextScope`
+
+```rust
+pub struct ContextScope<'borrow, 'scope, P: ClearCachedContext> { /* ... */ }
+```
+
+Sets the current execution context. Unlike `HandleScope`, `ContextScope` is not address-sensitive and does not need to be pinned.
+
+```rust
+impl<'scope, 'ct, P> ContextScope<'scope, '_, P> {
+    pub fn new(param: &'scope mut P, context: Local<'ct, Context>) -> P::NewScope;
+}
+```
+
+```rust
+let ctx_scope = ContextScope::new(&mut scope, context);
+// ctx_scope derefs to &mut PinnedRef<'_, HandleScope<'_>>
+let obj = Object::new(&ctx_scope);
+```
+
+---
+
+## `EscapableHandleScope`
+
+```rust
+pub struct EscapableHandleScope<'s, 'esc: 's, C = Context> { /* ... */ }
+```
+
+A `HandleScope` variant that lets you promote one `Local` to the parent scope's lifetime via `escape`. This is useful when a helper function needs to return a handle.
+
+```rust
+impl<'s, 'esc> EscapableHandleScope<'s, 'esc> {
+    pub fn new<P: NewEscapableHandleScope<'s>>(
+        scope: &'s mut P,
+    ) -> ScopeStorage<P::NewScope>;
+}
+
+impl<'s, 'esc, C> PinnedRef<'_, EscapableHandleScope<'s, 'esc, C>> {
+    /// Pushes the value into the parent scope. Cannot be called twice.
+    pub fn escape<T>(&mut self, value: Local<'_, T>) -> Local<'esc, T>;
+}
+```
+
+```rust
+fn make_string<'esc>(
+    outer: &mut v8::PinScope<'esc, '_>,
+) -> v8::Local<'esc, v8::String> {
+    let esc = std::pin::pin!(EscapableHandleScope::new(outer));
+    let mut esc = esc.init();
+    let s = v8::String::new(&esc, "hello").unwrap();
+    esc.escape(s)   // Local<'esc, String>
+}
+```
+
+---
+
+## `TryCatch`
+
+```rust
+pub struct TryCatch<'scope, 'obj, P> { /* ... */ }
+```
+
+An exception handler scope. Exceptions thrown inside are caught here rather than propagating to the caller.
+
+```rust
+impl<'scope, P: NewTryCatch<'scope>> TryCatch<'scope, '_, P> {
+    pub fn new(param: &'scope mut P) -> ScopeStorage<P::NewScope>;
+}
+```
+
+### Methods
+
+```rust
+impl<'obj, P> PinnedRef<'_, TryCatch<'_, 'obj, P>> {
+    /// Returns true if an exception was caught.
+    pub fn has_caught(&self) -> bool;
+
+    /// Returns the caught exception, if any.
+    pub fn exception(&self) -> Option<Local<'obj, Value>>;
+
+    /// Returns the caught Message object, if any.
+    pub fn message(&self) -> Option<Local<'obj, Message>>;
+
+    /// Re-throws the caught exception into the outer scope.
+    pub fn rethrow(&mut self) -> Option<Local<'obj, Value>>;
+
+    /// Clears the caught exception. After this, has_caught() returns false.
+    pub fn reset(&mut self);
+
+    /// Returns the stack trace, if any (requires a context scope).
+    pub fn stack_trace(&self) -> Option<Local<'obj, Value>>;
+
+    /// Returns true if execution was terminated (TerminateExecution).
+    pub fn has_terminated(&self) -> bool;
+
+    /// Returns true if execution can continue.
+    pub fn can_continue(&self) -> bool;
+
+    /// Controls whether caught exceptions are also reported (default: false).
+    pub fn set_verbose(&mut self, value: bool);
+}
+```
+
+```rust
+let tc = std::pin::pin!(TryCatch::new(&mut scope));
+let mut tc = tc.init();
+
+if let Some(result) = script.run(&tc) {
+    // success
+} else if tc.has_caught() {
+    let exc = tc.exception().unwrap();
+    // handle error
+}
+```
+
+---
+
+## `CallbackScope`
+
+```rust
+pub struct CallbackScope<'s, C = Context> { /* ... */ }
+```
+
+Used inside V8-invoked callbacks to bootstrap a `HandleScope`/`ContextScope` pair. Construction is `unsafe` — only use it at the very top of a callback.
+
+```rust
+impl<'s> CallbackScope<'s> {
+    pub unsafe fn new<P: NewCallbackScope<'s>>(param: P) -> ScopeStorage<P::NewScope>;
+}
+```
+
+Valid source types:
+- `Local<Context>`, `Local<Message>`, `Local<Object>`, `Local<Promise>`, `Local<SharedArrayBuffer>`
+- `&FunctionCallbackInfo`, `&PropertyCallbackInfo`, `&PromiseRejectMessage`, `&FastApiCallbackOptions`
+- `&mut Isolate`, `&mut OwnedIsolate` (produces a `CallbackScope<()>` — no context)
+
+---
+
+## Deref chain
+
+`PinnedRef` implements `Deref`/`DerefMut` to provide scope "inheritance":
+
+| From | To |
+|------|----|
+| `PinnedRef<'_, HandleScope<'_, ()>>` | `Isolate` |
+| `PinnedRef<'_, HandleScope<'_>>` | `PinnedRef<'_, HandleScope<'_, ()>>` |
+| `PinnedRef<'_, ContextScope<'_, '_>>` | `PinnedRef<'_, HandleScope<'_>>` |
+| `PinnedRef<'_, CallbackScope<'_, '_>>` | `PinnedRef<'_, HandleScope<'_, ()>>` |
+| `PinnedRef<'_, EscapableHandleScope<'s, 'esc, C>>` | `PinnedRef<'_, HandleScope<'s, C>>` |
+
+This means you can pass a `ContextScope` to any function that takes a `PinScope`.
+
+---
+
+## `PinnedRef` / `PinScope`
+
+```rust
+pub struct PinnedRef<'s, T>(Pin<&'s mut T>);
+```
+
+The type returned by `.init()`. It is a transparent wrapper around `Pin<&mut T>` with custom `Deref` implementations for the scope hierarchy. You will typically see it as its alias:
+
+```rust
+pub type PinScope<'s, 'i, C = Context> = PinnedRef<'s, HandleScope<'i, C>>;
+```
+
+### `SealedLocal` / `unseal`
+
+```rust
+pub struct SealedLocal<T>(pub(crate) NonNull<T>);
+```
+
+A `Local<T>` passed from V8 without a lifetime. Call `scope.unseal(sealed)` to bind it to a scope lifetime:
+
+```rust
+impl<'p> PinnedRef<'p, HandleScope<'_, Context>> {
+    pub unsafe fn unseal<'a, T>(&self, v: SealedLocal<T>) -> Local<'a, T>;
+}
+```

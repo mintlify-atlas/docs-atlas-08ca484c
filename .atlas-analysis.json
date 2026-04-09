@@ -1,0 +1,126 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "rusty_v8",
+  "projectDescription": "High-quality, zero-overhead Rust bindings for the V8 JavaScript engine, used as the foundation for Deno.",
+  "theme": "luma",
+  "primaryColor": "#d4a03c",
+  "lightColor": "#7c542c",
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "installation",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/platform-isolate",
+              "concepts/handles-scopes",
+              "concepts/contexts",
+              "concepts/values-types"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/running-javascript",
+              "guides/function-callbacks",
+              "guides/modules-esm",
+              "guides/error-handling",
+              "guides/snapshots"
+            ]
+          },
+          {
+            "group": "Advanced",
+            "pages": [
+              "advanced/wasm",
+              "advanced/cppgc",
+              "advanced/inspector",
+              "advanced/fast-api",
+              "advanced/build-configuration"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Initialization",
+            "pages": [
+              "api/v8-class",
+              "api/platform",
+              "api/isolate"
+            ]
+          },
+          {
+            "group": "Scopes & Handles",
+            "pages": [
+              "api/scopes",
+              "api/handles"
+            ]
+          },
+          {
+            "group": "Values & Types",
+            "pages": [
+              "api/value",
+              "api/primitives",
+              "api/objects",
+              "api/functions",
+              "api/arrays"
+            ]
+          },
+          {
+            "group": "Scripting",
+            "pages": [
+              "api/script",
+              "api/module",
+              "api/context"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Zero-overhead Rust bindings closely mirroring the V8 C++ API",
+    "Build V8 from source during `cargo build` — no pre-built binary blobs required",
+    "Published to crates.io with full docs.rs documentation",
+    "Supports prebuilt binary downloads for faster builds",
+    "ES modules, WebAssembly, and V8 Inspector protocol support",
+    "CppGC (C++ garbage collector) integration for managed object graphs",
+    "Fast API for optimized Rust↔JS function calls",
+    "Startup snapshot creation and restoration for faster initialization",
+    "Experimental v8 sandbox mode for enhanced security"
+  ],
+  "publicApiSurface": [
+    "v8::V8::initialize_platform / initialize / dispose",
+    "v8::new_default_platform / new_single_threaded_default_platform / new_unprotected_default_platform",
+    "v8::Isolate::new / OwnedIsolate",
+    "v8::HandleScope / ContextScope / EscapableHandleScope / TryCatch",
+    "v8::Context::new",
+    "v8::Script::compile / Script::run",
+    "v8::Module / ResolveModuleCallback",
+    "v8::Local<T> / Global<T> / Weak<T> / TracedReference<T>",
+    "v8::Value / String / Number / Boolean / Object / Array / Function / Promise / Symbol / BigInt",
+    "v8::Function::new / FunctionCallbackArguments / ReturnValue",
+    "v8::fast_api::CFunction / CFunctionInfo",
+    "v8::cppgc::Heap / GarbageCollected / Member",
+    "v8::inspector::V8Inspector / V8InspectorSession",
+    "v8::SnapshotCreator / StartupData",
+    "v8::script_compiler::compile / ScriptCompiler::Source / CachedData",
+    "v8::json::parse / json::stringify",
+    "v8::wasm::WasmStreaming / CompiledWasmModule",
+    "v8::ValueSerializer / ValueDeserializer",
+    "v8::CreateParams / IsolateHandle",
+    "v8::MAJOR_VERSION / MINOR_VERSION / VERSION_STRING"
+  ]
+}

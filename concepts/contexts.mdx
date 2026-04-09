@@ -1,0 +1,217 @@
+---
+title: "Contexts"
+description: "Learn what a V8 Context is, how to create one, how to enter it with ContextScope, and how to use ContextOptions to customize the global object and microtask queue."
+---
+
+A **Context** is an isolated JavaScript execution environment with its own global object. Different contexts within the same isolate are completely independent: code running in one context cannot directly access variables or objects from another.
+
+Contexts enable patterns like:
+- Running untrusted scripts without polluting your main environment
+- Providing different global APIs to different scripts
+- Implementing iframe-style sandboxes
+
+<Note>
+  Almost all V8 operations (compiling scripts, creating objects, calling functions, etc.) require an **active context**. The active context is set by entering a `ContextScope`.
+</Note>
+
+---
+
+## Creating a Context
+
+`Context::new` creates a new context and returns a `Local<Context>`. It requires an active `HandleScope` but does **not** require a pre-existing `ContextScope` — creating the context is the first step before entering one.
+
+```rust
+pub fn new<'s>(
+    scope: &PinScope<'s, '_, ()>,
+    options: ContextOptions,
+) -> Local<'s, Context>
+```
+
+The `()` type parameter on `PinScope` indicates that no context is required to call this function.
+
+```rust
+let platform = v8::new_default_platform(0, false).make_shared();
+v8::V8::initialize_platform(platform);
+v8::V8::initialize();
+
+let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+
+// Create a HandleScope — no context needed yet
+let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+let scope = &mut scope.init();
+
+// Create the context
+let context = v8::Context::new(scope, Default::default());
+```
+
+---
+
+## Entering a Context with `ContextScope`
+
+To make a context active, wrap your scope in a `ContextScope`. All JavaScript operations within the `ContextScope` run in that context.
+
+```rust
+pub fn new(
+    param: &'scope mut P,
+    context: Local<'ct, Context>,
+) -> P::NewScope
+```
+
+```rust
+let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+let scope = &mut scope.init();
+let context = v8::Context::new(scope, Default::default());
+
+// Enter the context
+let scope = &v8::ContextScope::new(scope, context);
+
+// Now we can compile and run JavaScript
+let code = v8::String::new(scope, "'Hello' + ' World!'").unwrap();
+let script = v8::Script::compile(scope, code, None).unwrap();
+let result = script.run(scope).unwrap();
+println!("{}", result.to_rust_string_lossy(scope));
+```
+
+The `ContextScope` derefs to the underlying `HandleScope`, so `scope` continues to work for all handle operations.
+
+You can also use the `scope_with_context!` macro to combine both steps:
+
+```rust
+// Equivalent to creating HandleScope + ContextScope separately
+v8::scope_with_context!(let scope, isolate, global_context_handle);
+```
+
+---
+
+## `ContextOptions`
+
+`ContextOptions` is a struct with optional fields for customizing the new context:
+
+```rust
+#[derive(Default)]
+pub struct ContextOptions<'s> {
+    /// An optional object template from which the global object will be created.
+    pub global_template: Option<Local<'s, ObjectTemplate>>,
+
+    /// An optional existing global object to reuse. The state of the object
+    /// will be completely reset; only object identity is preserved.
+    pub global_object: Option<Local<'s, Value>>,
+
+    /// An optional microtask queue. If not set, the per-isolate default is used.
+    pub microtask_queue: Option<*mut MicrotaskQueue>,
+}
+```
+
+Pass `Default::default()` (or `ContextOptions::default()`) for a standard context with V8's built-in global object (containing `Object`, `Array`, `Function`, `Promise`, etc.).
+
+### Custom global object template
+
+Use `global_template` to expose host functions and objects to JavaScript:
+
+```rust
+let global_template = v8::ObjectTemplate::new(scope);
+
+// Add a native function to the global object
+let name = v8::String::new(scope, "print").unwrap();
+let func = v8::FunctionTemplate::new(scope, |
+    scope: &mut v8::HandleScope,
+    args: v8::FunctionCallbackArguments,
+    _ret: v8::ReturnValue,
+| {
+    let arg = args.get(0);
+    println!("{}", arg.to_rust_string_lossy(scope));
+});
+global_template.set(name.into(), func.into());
+
+let context = v8::Context::new(scope, v8::ContextOptions {
+    global_template: Some(global_template),
+    ..Default::default()
+});
+```
+
+---
+
+## Accessing the global object
+
+Every context has a **global proxy object** that is the top-level `this` in JavaScript. Retrieve it via `Context::global`:
+
+```rust
+let global = context.global(scope);
+// `global` is a Local<Object> — you can set and get properties on it
+```
+
+<Note>
+  The object returned by `context.global()` is a thin **proxy** whose prototype points to the actual global object. This is intentional; V8 uses this design for security (similar to browser frame security).
+</Note>
+
+---
+
+## Storing embedder data in a Context
+
+Contexts can hold arbitrary Rust data via typed slots:
+
+```rust
+// Store data associated with this context
+context.set_slot(std::rc::Rc::new(MyContextState { counter: 0 }));
+
+// Retrieve it later
+if let Some(state) = context.get_slot::<MyContextState>() {
+    println!("counter = {}", state.counter);
+}
+
+// Remove it
+context.remove_slot::<MyContextState>();
+```
+
+Each type has exactly one slot per context. Storing a second value of the same type replaces the first. Slot data is dropped when the context is garbage collected.
+
+---
+
+## Creating a Context from a snapshot
+
+If you have serialized a context into a startup snapshot, you can restore it efficiently:
+
+```rust
+let context = v8::Context::from_snapshot(
+    scope,
+    0, // snapshot index
+    Default::default(),
+);
+```
+
+---
+
+## Full example
+
+The following reproduces the `examples/hello_world.rs` pattern:
+
+```rust
+fn main() {
+    let platform = v8::new_default_platform(0, false).make_shared();
+    v8::V8::initialize_platform(platform);
+    v8::V8::initialize();
+
+    let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+
+    // Create a HandleScope (no context needed yet)
+    v8::scope!(let handle_scope, isolate);
+
+    // Create a new context
+    let context = v8::Context::new(handle_scope, Default::default());
+
+    // Enter the context
+    let scope = &v8::ContextScope::new(handle_scope, context);
+
+    // Compile and run JavaScript
+    let code = v8::String::new(scope, "'Hello' + ' World!'").unwrap();
+    let script = v8::Script::compile(scope, code, None).unwrap();
+    let result = script.run(scope).unwrap();
+
+    println!("{}", result.to_rust_string_lossy(scope));
+
+    unsafe { v8::V8::dispose() };
+    v8::V8::dispose_platform();
+}
+```
+
+Output: `Hello World!`

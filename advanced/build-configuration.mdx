@@ -1,0 +1,263 @@
+---
+title: "Build Configuration"
+description: "Configure the rusty_v8 build process with environment variables and Cargo features."
+---
+
+rusty_v8 ships with a sophisticated build script that can either download a prebuilt static library or compile V8 from source. The behavior is controlled entirely through environment variables and Cargo features — no changes to `Cargo.toml` are required for most scenarios.
+
+## Binary vs. source builds
+
+By default, `cargo build` downloads a prebuilt `libv8` for your platform from the [rusty_v8 GitHub releases](https://github.com/denoland/rusty_v8/releases). This avoids the 30+ minute V8 compilation time.
+
+Set `V8_FROM_SOURCE=1` to compile V8 from source instead:
+
+```bash
+V8_FROM_SOURCE=1 cargo build -vv
+```
+
+<Note>
+  Building from source requires Python 3 (`python3` in `PATH`), `curl`, and `libclang` 19+. On Ubuntu:
+
+  ```bash
+  sudo apt install libglib2.0-dev libclang-19-dev
+  export LIBCLANG_PATH=/usr/lib/llvm-19/lib
+  ```
+</Note>
+
+## Environment variables
+
+### Build mode
+
+<AccordionGroup>
+  <Accordion title="V8_FROM_SOURCE">
+    **Type:** boolean flag (`1` / `true`)
+
+    Forces a full source build of V8. Required when using experimental Cargo features such as `v8_enable_sandbox`. CI always builds from source.
+
+    ```bash
+    V8_FROM_SOURCE=1 cargo build -vv
+    ```
+  </Accordion>
+
+  <Accordion title="V8_FORCE_DEBUG">
+    **Type:** boolean flag (`true`)
+
+    Links against a debug build of V8 instead of the default release build. Useful when debugging low-level V8 issues, but significantly slower.
+
+    ```bash
+    V8_FORCE_DEBUG=true cargo build
+    ```
+  </Accordion>
+</AccordionGroup>
+
+### Prebuilt binary location
+
+<AccordionGroup>
+  <Accordion title="RUSTY_V8_MIRROR">
+    **Type:** URL or filesystem path
+
+    Overrides the base URL from which prebuilt archives are downloaded. Accepts `http://`, `https://`, and bare file paths. The default is `https://github.com/denoland/rusty_v8/releases`.
+
+    ```bash
+    export RUSTY_V8_MIRROR=$HOME/.cache/rusty_v8
+    ```
+
+    To populate a local mirror cache:
+
+    ```bash
+    #!/bin/bash
+    # see https://github.com/denoland/rusty_v8/releases
+    for REL in v0.13.0 v0.12.0; do
+      mkdir -p $RUSTY_V8_MIRROR/$REL
+      for FILE in \
+        librusty_v8_debug_x86_64-unknown-linux-gnu.a \
+        librusty_v8_release_x86_64-unknown-linux-gnu.a \
+      ; do
+        if [ ! -f $RUSTY_V8_MIRROR/$REL/$FILE ]; then
+          wget -O $RUSTY_V8_MIRROR/$REL/$FILE \
+            https://github.com/denoland/rusty_v8/releases/download/$REL/$FILE
+        fi
+      done
+    done
+    ```
+  </Accordion>
+
+  <Accordion title="RUSTY_V8_ARCHIVE">
+    **Type:** URL or filesystem path
+
+    Points directly to a specific prebuilt archive file, bypassing version-based resolution. Useful when you have a custom-built archive.
+
+    ```bash
+    export RUSTY_V8_ARCHIVE=/path/to/custom_archive.a
+    cargo build
+    ```
+
+    Also accepts a URL:
+
+    ```bash
+    export RUSTY_V8_ARCHIVE=https://example.com/librusty_v8_release_x86_64-unknown-linux-gnu.a
+    ```
+  </Accordion>
+</AccordionGroup>
+
+### Source build toolchain
+
+These variables only apply when `V8_FROM_SOURCE=1` is set.
+
+<AccordionGroup>
+  <Accordion title="GN">
+    **Type:** path to executable
+
+    Path to the `gn` build system binary. If unset, the build script downloads it automatically.
+
+    ```bash
+    export GN=/usr/local/bin/gn
+    ```
+  </Accordion>
+
+  <Accordion title="NINJA">
+    **Type:** path to executable
+
+    Path to the `ninja` build tool. If unset, the build script downloads it automatically.
+
+    ```bash
+    export NINJA=/usr/local/bin/ninja
+    ```
+  </Accordion>
+
+  <Accordion title="CLANG_BASE_PATH">
+    **Type:** filesystem path
+
+    Directory containing a `bin/clang` and `bin/llvm` installation. Skip the automatic clang download by pointing to an existing installation. V8 relies on bleeding-edge features; LLVM 8.0+ or Apple Clang 11.0+ is required.
+
+    ```bash
+    export CLANG_BASE_PATH=/usr/lib/llvm-19
+    ```
+  </Accordion>
+
+  <Accordion title="GN_ARGS">
+    **Type:** string of GN arguments
+
+    Extra arguments passed verbatim to `gn gen`. Useful for workarounds or custom build configurations.
+
+    ```bash
+    # Workaround for "unknown argument: '-gno-inline-line-tables'"
+    export GN_ARGS="no_inline_line_tables=false"
+    ```
+  </Accordion>
+
+  <Accordion title="SCCACHE / CCACHE">
+    **Type:** path to executable (optional)
+
+    If `sccache` or `ccache` is installed, the build script detects and uses it automatically to cache compilation artifacts — dramatically reducing rebuild times. Set the variable explicitly if the binary is not in `PATH`.
+
+    ```bash
+    export SCCACHE=/home/user/.cargo/bin/sccache
+    # or
+    export CCACHE=/usr/bin/ccache
+    ```
+
+    See [sccache](https://github.com/mozilla/sccache) and [ccache](https://ccache.dev/).
+  </Accordion>
+</AccordionGroup>
+
+## Cargo features
+
+Declare features in your `Cargo.toml` `[dependencies]` section:
+
+```toml
+[dependencies]
+v8 = { version = "147", features = ["simdutf"] }
+```
+
+| Feature | Default | Description |
+|---|---|---|
+| `use_custom_libcxx` | **enabled** | Build against the bundled `libc++` rather than the system C++ standard library. Disable only if you need ABI compatibility with a specific system `libc++`. |
+| `simdutf` | disabled | Enable [simdutf](https://github.com/simdutf/simdutf) for faster UTF encoding/decoding. |
+| `v8_enable_pointer_compression` | disabled | Enable V8 pointer compression — reduces heap memory on 64-bit systems by using 32-bit relative pointers. Limits the V8 heap to 4 GB. |
+| `v8_enable_sandbox` | disabled | Enable V8 sandbox mode (implies `v8_enable_pointer_compression`). See below. |
+| `v8_enable_v8_checks` | disabled | Enable V8's internal assertion checks. Useful for debugging V8 integration issues. |
+
+### `v8_enable_sandbox`
+
+<Warning>
+  `v8_enable_sandbox` is an **experimental** feature. It has no prebuilt archives, requires `V8_FROM_SOURCE=1`, is not tested in CI, and may have increased overhead or API limitations. Only use it in security-focused contexts where you are running potentially malicious JavaScript.
+</Warning>
+
+The V8 sandbox improves safety when executing untrusted JavaScript by placing V8 heap objects inside a memory cage. Key implications:
+
+- Allocates approximately **1 TB of virtual memory** (not physical — most OSes allow 128–256 TB per process).
+- Implies `v8_enable_pointer_compression`, limiting the V8 heap to 4 GB.
+- Creating isolates with the sandbox enabled carries additional API restrictions.
+- Must be built from source:
+
+```bash
+V8_FROM_SOURCE=1 cargo build --features v8_enable_sandbox
+```
+
+```toml
+[dependencies]
+v8 = { version = "147", features = ["v8_enable_sandbox"] }
+```
+
+## Download cache
+
+When using prebuilt binaries, the build script caches archives in your Cargo home directory to avoid re-downloading when switching branches. Running `cargo build -vv` prints the URL and cache path:
+
+```
+[v8 0.87.0] static lib URL: https://github.com/denoland/rusty_v8/releases/download/v0.87.0/librusty_v8_release_aarch64-apple-darwin.a.gz
+[v8 0.87.0] Looking for download in '"/Users/<name>/.cargo/.rusty_v8/https___github_com_denoland_rusty_v8_releases_download_v0_87_0_librusty_v8_release_aarch64_apple_darwin_a_gz"'
+```
+
+To pre-populate the cache manually:
+
+```bash
+curl -L https://github.com/denoland/rusty_v8/releases/download/v0.87.0/librusty_v8_release_aarch64-apple-darwin.a.gz \
+  > /Users/<name>/.cargo/.rusty_v8/https___github_com_denoland_rusty_v8_releases_download_v0_87_0_librusty_v8_release_aarch64_apple_darwin_a_gz
+```
+
+## Platform notes
+
+<AccordionGroup>
+  <Accordion title="Linux">
+    Install glib development headers before building from source:
+
+    ```bash
+    sudo apt install libglib2.0-dev
+    ```
+  </Accordion>
+
+  <Accordion title="macOS">
+    Xcode and Xcode Command Line Tools must be installed. On recent macOS, pass `PYTHON=python3` explicitly since `python` may not be symlinked:
+
+    ```bash
+    PYTHON=python3 V8_FROM_SOURCE=1 cargo build
+    ```
+  </Accordion>
+
+  <Accordion title="Windows">
+    Only the 64-bit toolchain is supported. 32-bit targets are not supported.
+  </Accordion>
+
+  <Accordion title="Android (cross-compilation)">
+    Cross-compile from an `x86_64` host:
+
+    ```bash
+    rustup target add aarch64-linux-android
+    V8_FROM_SOURCE=1 cargo build -vv --target aarch64-linux-android
+    ```
+
+    Or use [cross](https://github.com/cross-rs/cross):
+
+    ```bash
+    docker build \
+      --build-arg CROSS_BASE_IMAGE=ghcr.io/cross-rs/aarch64-linux-android:0.2.5 \
+      -t cross-rusty_v8:aarch64-linux-android .
+    V8_FROM_SOURCE=1 cross build -vv --target aarch64-linux-android
+    ```
+  </Accordion>
+</AccordionGroup>
+
+<Tip>
+  If V8 compilation takes over 30 minutes, install [sccache](https://github.com/mozilla/sccache). The build script detects it automatically and caches compiled object files across rebuilds, reducing subsequent build times to under a minute for small changes.
+</Tip>

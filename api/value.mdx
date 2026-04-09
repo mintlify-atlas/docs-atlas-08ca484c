@@ -1,0 +1,220 @@
+---
+title: "Value"
+description: "The base Value type and its type-check and conversion methods."
+---
+
+`Value` is the root of the V8 object hierarchy. Every JavaScript value — numbers, strings, objects, functions, etc. — can be represented as a `Local<Value>`. From there you can inspect the runtime type with the `is_*` family of methods and convert to a more specific type with the `to_*` conversions.
+
+---
+
+## Type checks
+
+All methods take `&self` and return `bool`.
+
+### Nullish / boolean primitives
+
+```rust
+impl Value {
+    pub fn is_undefined(&self) -> bool;
+    pub fn is_null(&self) -> bool;
+    pub fn is_null_or_undefined(&self) -> bool;
+
+    /// Checks value === true  (not a truthiness check)
+    pub fn is_true(&self) -> bool;
+
+    /// Checks value === false  (not a falsiness check)
+    pub fn is_false(&self) -> bool;
+}
+```
+
+### Primitive types
+
+```rust
+impl Value {
+    pub fn is_boolean(&self) -> bool;
+    pub fn is_number(&self) -> bool;
+    pub fn is_int32(&self) -> bool;
+    pub fn is_uint32(&self) -> bool;
+    pub fn is_big_int(&self) -> bool;
+    pub fn is_string(&self) -> bool;
+    pub fn is_symbol(&self) -> bool;
+
+    /// True if this is either a String or a Symbol.
+    pub fn is_name(&self) -> bool;
+}
+```
+
+### Object types
+
+```rust
+impl Value {
+    pub fn is_object(&self) -> bool;
+    pub fn is_array(&self) -> bool;
+    pub fn is_function(&self) -> bool;
+    pub fn is_async_function(&self) -> bool;
+    pub fn is_generator_function(&self) -> bool;
+    pub fn is_promise(&self) -> bool;
+    pub fn is_map(&self) -> bool;
+    pub fn is_set(&self) -> bool;
+    pub fn is_map_iterator(&self) -> bool;
+    pub fn is_set_iterator(&self) -> bool;
+    pub fn is_generator_object(&self) -> bool;
+    pub fn is_weak_map(&self) -> bool;
+    pub fn is_weak_set(&self) -> bool;
+    pub fn is_reg_exp(&self) -> bool;
+    pub fn is_date(&self) -> bool;
+    pub fn is_external(&self) -> bool;
+    pub fn is_arguments_object(&self) -> bool;
+    pub fn is_native_error(&self) -> bool;
+    pub fn is_proxy(&self) -> bool;
+}
+```
+
+### Boxed primitive objects
+
+```rust
+impl Value {
+    pub fn is_boolean_object(&self) -> bool;
+    pub fn is_number_object(&self) -> bool;
+    pub fn is_string_object(&self) -> bool;
+    pub fn is_symbol_object(&self) -> bool;
+    pub fn is_big_int_object(&self) -> bool;
+}
+```
+
+### Typed arrays and buffers
+
+```rust
+impl Value {
+    pub fn is_array_buffer(&self) -> bool;
+    pub fn is_array_buffer_view(&self) -> bool;
+    pub fn is_typed_array(&self) -> bool;
+    pub fn is_shared_array_buffer(&self) -> bool;
+    pub fn is_data_view(&self) -> bool;
+    pub fn is_uint8_array(&self) -> bool;
+    pub fn is_uint8_clamped_array(&self) -> bool;
+    pub fn is_int8_array(&self) -> bool;
+    pub fn is_uint16_array(&self) -> bool;
+    pub fn is_int16_array(&self) -> bool;
+    pub fn is_uint32_array(&self) -> bool;
+    pub fn is_int32_array(&self) -> bool;
+    pub fn is_float16_array(&self) -> bool;
+    pub fn is_float32_array(&self) -> bool;
+    pub fn is_float64_array(&self) -> bool;
+    pub fn is_big_int64_array(&self) -> bool;
+    pub fn is_big_uint64_array(&self) -> bool;
+}
+```
+
+### WebAssembly / modules
+
+```rust
+impl Value {
+    pub fn is_wasm_memory_object(&self) -> bool;
+    pub fn is_wasm_module_object(&self) -> bool;
+    pub fn is_module_namespace_object(&self) -> bool;
+}
+```
+
+---
+
+## Type conversions
+
+All conversion methods require a scope and return `Option<Local<'s, T>>`. They return `None` if the conversion fails (e.g. due to a thrown exception or an incompatible type).
+
+```rust
+impl Value {
+    pub fn to_string<'s>(&self, scope: &PinScope<'s, '_>) -> Option<Local<'s, String>>;
+
+    /// Like to_string but also formats error objects.
+    pub fn to_detail_string<'s>(&self, scope: &PinScope<'s, '_>) -> Option<Local<'s, String>>;
+
+    pub fn to_number<'s>(&self, scope: &PinScope<'s, '_>) -> Option<Local<'s, Number>>;
+    pub fn to_integer<'s>(&self, scope: &PinScope<'s, '_>) -> Option<Local<'s, Integer>>;
+    pub fn to_uint32<'s>(&self, scope: &PinScope<'s, '_>) -> Option<Local<'s, Uint32>>;
+    pub fn to_int32<'s>(&self, scope: &PinScope<'s, '_>) -> Option<Local<'s, Int32>>;
+    pub fn to_big_int<'s>(&self, scope: &PinScope<'s, '_>) -> Option<Local<'s, BigInt>>;
+    pub fn to_object<'s>(&self, scope: &PinScope<'s, '_>) -> Option<Local<'s, Object>>;
+
+    /// Coerces to Boolean using JavaScript's Boolean() conversion.
+    /// Never fails.
+    pub fn to_boolean<'s>(&self, scope: &PinScope<'s, '_, ()>) -> Local<'s, Boolean>;
+}
+```
+
+### Primitive value extractors
+
+These return `Option<T>` (via a `Maybe<T>` bridge) and fail when the JS conversion throws:
+
+```rust
+impl Value {
+    pub fn number_value(&self, scope: &PinScope<'_, '_>) -> Option<f64>;
+    pub fn integer_value(&self, scope: &PinScope<'_, '_>) -> Option<i64>;
+    pub fn uint32_value(&self, scope: &PinScope<'_, '_>) -> Option<u32>;
+    pub fn int32_value(&self, scope: &PinScope<'_, '_>) -> Option<i32>;
+
+    /// Never fails — equivalent to !!value in JS.
+    pub fn boolean_value(&self, scope: &PinScope<'_, '_, ()>) -> bool;
+}
+```
+
+---
+
+## Equality and identity
+
+```rust
+impl Value {
+    /// Corresponds to the `===` operator.
+    pub fn strict_equals(&self, that: Local<Value>) -> bool;
+
+    /// Corresponds to Object.is(a, b).
+    /// Differs from strict_equals for +0/-0 and NaN.
+    pub fn same_value(&self, that: Local<Value>) -> bool;
+
+    /// Corresponds to the instanceof operator.
+    pub fn instance_of(
+        &self,
+        scope: &PinScope<'_, '_>,
+        object: Local<Object>,
+    ) -> Option<bool>;
+}
+```
+
+---
+
+## Type information
+
+```rust
+impl Value {
+    /// Returns the typeof string ("number", "string", etc.).
+    pub fn type_of<'s>(&self, scope: &PinScope<'s, '_, ()>) -> Local<'s, String>;
+
+    /// Returns the identity hash for this value.
+    pub fn get_hash(&self) -> u32;
+}
+```
+
+---
+
+## Pattern: safe downcasting
+
+Use `try_cast` on a `Local<Value>` to downcast:
+
+```rust
+let val: Local<Value> = get_value(&scope);
+
+match () {
+    _ if val.is_string() => {
+        let s = val.try_cast::<v8::String>().unwrap();
+        println!("{}", s.to_rust_string_lossy(&scope));
+    }
+    _ if val.is_number() => {
+        let n = val.try_cast::<Number>().unwrap();
+        println!("{}", n.value());
+    }
+    _ if val.is_null_or_undefined() => {
+        println!("null or undefined");
+    }
+    _ => {}
+}
+```

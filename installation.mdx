@@ -1,0 +1,150 @@
+---
+title: "Installation"
+description: "Add the v8 crate to your Rust project and configure the build for your platform."
+---
+
+## Add the dependency
+
+The crate is published on crates.io under the name **`v8`**. Add it to your `Cargo.toml`:
+
+```toml
+[dependencies]
+v8 = "147.0.0"
+```
+
+<Note>
+  The repository is named `rusty_v8` but the crate published to crates.io is **`v8`**. Use `v8` in your `Cargo.toml`.
+</Note>
+
+## Install steps
+
+<Steps>
+  <Step title="Add v8 to Cargo.toml">
+    Open your project's `Cargo.toml` and add `v8` under `[dependencies]`:
+
+    ```toml
+    [dependencies]
+    v8 = "147.0.0"
+    ```
+  </Step>
+
+  <Step title="Run cargo build">
+    By default, `cargo build` downloads a prebuilt static library from GitHub Releases and links against it. No extra setup is required for most platforms.
+
+    ```bash
+    cargo build
+    ```
+
+    The first build downloads the prebuilt archive for your platform. Subsequent builds use the cached archive.
+  </Step>
+
+  <Step title="(Optional) Build V8 from source">
+    To compile V8 from source instead of using a prebuilt binary, set the `V8_FROM_SOURCE` environment variable:
+
+    ```bash
+    V8_FROM_SOURCE=1 cargo build -vv
+    ```
+
+    Building from source requires Python 3 available as `python3` in your `PATH`, and `curl`. See the platform requirements below for additional dependencies.
+  </Step>
+</Steps>
+
+## Prebuilt binaries
+
+By default, `cargo build` downloads a prebuilt static library (`librusty_v8_release_<target>.a`) from GitHub Releases. This avoids the 30+ minute compile time for V8 itself.
+
+You can cache these archives to avoid re-downloading when switching branches:
+
+```bash
+cargo build -vv
+# Look for lines like:
+# [v8 147.0.0] static lib URL: https://github.com/denoland/rusty_v8/releases/download/...
+# [v8 147.0.0] Looking for download in '"/path/to/.cargo/.rusty_v8/..."'
+```
+
+Use `curl` to pre-populate the cache at the path shown in the log output.
+
+## Platform requirements (building from source)
+
+<Tabs>
+  <Tab title="Linux">
+    Install glib-2.0 development files so that `pkg-config` can find them:
+
+    ```bash
+    sudo apt install libglib2.0-dev
+    ```
+
+    Building from source also requires libclang 19+ for bindgen:
+
+    ```bash
+    sudo apt install libclang-19-dev
+    export LIBCLANG_PATH=/usr/lib/llvm-19/lib
+    ```
+  </Tab>
+  <Tab title="macOS">
+    Install Xcode and Xcode Command Line Tools. Recent macOS versions no longer ship `python` symlinked to Python 3, so pass `PYTHON` explicitly:
+
+    ```bash
+    PYTHON=python3 V8_FROM_SOURCE=1 cargo build -vv
+    ```
+  </Tab>
+  <Tab title="Windows">
+    The 64-bit toolchain must be used. 32-bit targets are not supported.
+
+    ```bash
+    V8_FROM_SOURCE=1 cargo build -vv
+    ```
+  </Tab>
+  <Tab title="Android">
+    Cross-compile from an x86_64 host to `aarch64` or `x86_64` Android:
+
+    ```bash
+    rustup target add aarch64-linux-android
+    V8_FROM_SOURCE=1 cargo build -vv --target aarch64-linux-android
+    ```
+
+    Or use [cross](https://github.com/cross-rs/cross):
+
+    ```bash
+    docker build \
+      --build-arg CROSS_BASE_IMAGE=ghcr.io/cross-rs/aarch64-linux-android:0.2.5 \
+      -t cross-rusty_v8:aarch64-linux-android .
+    V8_FROM_SOURCE=1 cross build -vv --target aarch64-linux-android
+    ```
+  </Tab>
+</Tabs>
+
+## Environment variables
+
+| Variable | Description |
+|---|---|
+| `V8_FROM_SOURCE` | Set to `1` to build V8 from source instead of downloading a prebuilt binary. |
+| `V8_FORCE_DEBUG` | Set to `true` to link against a debug build of V8. Defaults to release builds. |
+| `RUSTY_V8_MIRROR` | URL or file path from which to download prebuilt archives. Defaults to `https://github.com/denoland/rusty_v8/releases`. Accepts `http://`, `https://`, and file paths. |
+| `RUSTY_V8_ARCHIVE` | Path or URL to a specific prebuilt `.a` archive to use. Overrides the default download. |
+
+### Using a local mirror
+
+To avoid repeated downloads, point `RUSTY_V8_MIRROR` at a local directory:
+
+```bash
+export RUSTY_V8_MIRROR=$HOME/.cache/rusty_v8
+```
+
+Then populate it by downloading the archives you need from GitHub Releases into that directory.
+
+## Build caching
+
+V8 takes over 30 minutes to compile from source. Use [sccache](https://github.com/mozilla/sccache) or [ccache](https://ccache.dev/) to cache compilation artifacts across builds. The build scripts detect them automatically.
+
+```bash
+# Install sccache
+cargo install sccache
+
+# Or set the path explicitly if not in $PATH
+export SCCACHE=/path/to/sccache
+```
+
+<Tip>
+  For CI environments building from source, sccache significantly reduces build times after the first run.
+</Tip>

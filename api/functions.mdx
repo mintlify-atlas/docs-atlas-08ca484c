@@ -1,0 +1,232 @@
+---
+title: "Functions"
+description: "JavaScript functions: creating, calling, and defining templates."
+---
+
+rusty_v8 provides two ways to expose Rust code as JavaScript functions:
+
+- **`Function::new`** — creates a callable `Function` object directly in the current context.
+- **`FunctionTemplate`** — a reusable blueprint that can be instantiated across multiple contexts.
+
+---
+
+## Callback signature
+
+Every function callback has this Rust signature:
+
+```rust
+fn my_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let n = args.get(0);
+    rv.set(n);
+}
+```
+
+The callback type alias is:
+
+```rust
+pub type FunctionCallback = unsafe extern "C" fn(*const FunctionCallbackInfo);
+```
+
+rusty_v8 converts the safe Rust closure via `MapFnTo<FunctionCallback>`, so you pass the closure directly to the constructors.
+
+---
+
+## `Function`
+
+### Creating
+
+```rust
+impl Function {
+    /// Create a Function in the current context from a callback.
+    pub fn new<'s>(
+        scope: &mut PinScope<'s, '_>,
+        callback: impl MapFnTo<FunctionCallback>,
+    ) -> Option<Local<'s, Function>>;
+}
+```
+
+### Calling
+
+```rust
+impl Function {
+    /// Call the function. recv is `this`; pass `undefined` for a plain call.
+    pub fn call<'s>(
+        &self,
+        scope: &PinScope<'s, '_>,
+        recv: Local<Value>,
+        args: &[Local<Value>],
+    ) -> Option<Local<'s, Value>>;
+
+    /// Equivalent to `new Func(args)`.
+    pub fn new_instance<'s>(
+        &self,
+        scope: &PinScope<'s, '_>,
+        args: &[Local<Value>],
+    ) -> Option<Local<'s, Object>>;
+}
+```
+
+```rust
+let func = Function::new(&mut scope, |scope, args, mut rv| {
+    let x = args.get(0).number_value(scope).unwrap_or(0.0);
+    rv.set_double(x * 2.0);
+}).unwrap();
+
+let recv = v8::undefined(&scope).into();
+let arg = v8::Number::new(&scope, 21.0).into();
+let result = func.call(&scope, recv, &[arg]).unwrap();
+// result is 42.0
+```
+
+### Name
+
+```rust
+impl Function {
+    pub fn get_name<'s>(&self, scope: &PinScope<'s, '_>) -> Local<'s, String>;
+    pub fn set_name(&self, name: Local<String>);
+    pub fn get_script_line_number(&self) -> i32;
+    pub fn get_script_column_number(&self) -> i32;
+}
+```
+
+---
+
+## `FunctionBuilder`
+
+A builder for configuring a `Function` or `FunctionTemplate` before creating it.
+
+```rust
+pub struct FunctionBuilder<'s, T> {
+    pub callback: FunctionCallback,
+    pub data: Option<Local<'s, Value>>,
+    pub length: i32,
+    pub constructor_behavior: ConstructorBehavior,
+    pub side_effect_type: SideEffectType,
+    // ...
+}
+
+impl<'s, T> FunctionBuilder<'s, T> {
+    pub fn new(callback: impl MapFnTo<FunctionCallback>) -> Self;
+
+    /// Attach embedder data accessible via args.data() in the callback.
+    pub fn data(self, data: Local<'s, Value>) -> Self;
+
+    /// Formal parameter count visible as Function.length in JS.
+    pub fn length(self, length: i32) -> Self;
+
+    pub fn constructor_behavior(self, b: ConstructorBehavior) -> Self;
+    pub fn side_effect_type(self, t: SideEffectType) -> Self;
+}
+
+impl<'s> FunctionBuilder<'s, Function> {
+    pub fn build(self, scope: &PinScope<'s, '_>) -> Option<Local<'s, Function>>;
+}
+```
+
+---
+
+## `FunctionCallbackArguments`
+
+Provides access to the call-site context inside a callback.
+
+```rust
+pub struct FunctionCallbackArguments<'s>(&'s FunctionCallbackInfo);
+
+impl<'s> FunctionCallbackArguments<'s> {
+    /// Get argument at index i. Returns undefined if i >= length().
+    pub fn get(&self, i: i32) -> Local<'s, Value>;
+
+    /// Number of arguments passed by the caller.
+    pub fn length(&self) -> i32;
+
+    /// The `this` receiver object.
+    pub fn this(&self) -> Local<'s, Object>;
+
+    /// The data value set in the FunctionBuilder.
+    pub fn data(&self) -> Local<'s, Value>;
+
+    /// new.target — defined only when called with `new`.
+    pub fn new_target(&self) -> Local<'s, Value>;
+
+    /// Returns true when called via `new`.
+    pub fn is_construct_call(&self) -> bool;
+}
+```
+
+---
+
+## `ReturnValue`
+
+Set the return value of the callback.
+
+```rust
+pub struct ReturnValue<'cb, T = Value>(/* ... */);
+
+impl<T> ReturnValue<'_, T>
+where
+    for<'s> Local<'s, T>: Into<Local<'s, Value>>,
+{
+    pub fn set(&mut self, value: Local<T>);
+    pub fn set_bool(&mut self, value: bool);
+    pub fn set_int32(&mut self, value: i32);
+    pub fn set_uint32(&mut self, value: u32);
+    pub fn set_double(&mut self, value: f64);
+    pub fn set_null(&mut self);
+    pub fn set_undefined(&mut self);
+    pub fn set_empty_string(&mut self);
+
+    /// Read back the current return value.
+    pub fn get<'s>(&self, scope: &PinScope<'s, '_>) -> Local<'s, Value>;
+}
+```
+
+<Note>
+If you do not call any `set_*` method the return value defaults to `undefined`.
+</Note>
+
+---
+
+## `ConstructorBehavior` / `SideEffectType`
+
+```rust
+pub enum ConstructorBehavior {
+    /// Function can be called with `new` (has a .prototype).
+    Allow,
+    /// Function cannot be called with `new`. Slightly faster to create.
+    Throw,
+}
+
+pub enum SideEffectType {
+    HasSideEffect,
+    HasNoSideEffect,
+    HasSideEffectToReceiver,
+}
+```
+
+---
+
+## Full example
+
+```rust
+fn multiply_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let a = args.get(0).number_value(scope).unwrap_or(0.0);
+    let b = args.get(1).number_value(scope).unwrap_or(0.0);
+    rv.set_double(a * b);
+}
+
+// In an active ContextScope:
+let func = v8::Function::new(&mut scope, multiply_callback).unwrap();
+
+let key = v8::String::new(&scope, "multiply").unwrap();
+let global = scope.get_current_context().global(&scope);
+global.set(&scope, key.into(), func.into());
+// Now JS can call globalThis.multiply(3, 7) => 21
+```

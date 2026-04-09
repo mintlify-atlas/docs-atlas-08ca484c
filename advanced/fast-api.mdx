@@ -1,0 +1,271 @@
+---
+title: "Fast API"
+description: "Use the V8 Fast API for optimized Rust-to-JavaScript function calls."
+---
+
+V8's Fast API is a mechanism that lets V8's JIT compiler call your Rust functions directly — without going through the normal slow-path callback dispatch — when a function is called frequently enough to be JIT-compiled.
+
+Normal function callbacks (`FunctionCallback`) always take the same slow path: V8 boxes arguments into `Local<Value>` handles and calls your Rust function through a generic pointer. The Fast API bypasses this overhead by letting V8 call a typed Rust function with unboxed primitive arguments, matching the calling convention of a C function.
+
+<Warning>
+  The Fast API is an advanced optimization feature. The gain is only measurable in tight loops or extremely hot code paths where callback overhead is the bottleneck. Incorrect type annotations will cause V8 to silently fall back to the slow path or produce undefined behavior. Always test with the slow path first.
+</Warning>
+
+## When to use it
+
+Use the Fast API when:
+
+- A native function is called thousands of times in a tight JavaScript loop.
+- The function takes or returns only primitive types (`i32`, `u32`, `f64`, `bool`, etc.).
+- You have measured that the slow-path callback is a meaningful bottleneck.
+
+Do **not** use it when:
+- The function creates JavaScript objects, throws exceptions, or needs a `HandleScope`.
+- The function is called infrequently.
+
+## Core types
+
+<AccordionGroup>
+  <Accordion title="CFunction">
+    A `(address, type_info)` pair that V8 uses to call your function directly. Constructed at compile time using `const fn`.
+
+    ```rust
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct CFunction(v8__CFunction);
+
+    impl CFunction {
+      pub const fn new(
+        address: *const c_void,
+        type_info: &CFunctionInfo,
+      ) -> Self { /* ... */ }
+
+      pub const fn address(&self) -> *const c_void { /* ... */ }
+      pub const fn type_info(&self) -> &CFunctionInfo { /* ... */ }
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="CFunctionInfo">
+    Describes the full signature of a fast function: its return type, argument types, and how 64-bit integers are represented.
+
+    ```rust
+    #[repr(transparent)]
+    pub struct CFunctionInfo(v8__CFunctionInfo);
+
+    impl CFunctionInfo {
+      /// |return_info| describes the function's return type.
+      /// |arg_info| is an array of |arg_count| CTypeInfos describing the arguments.
+      /// Only the last argument may be of the special type CTypeInfo::kCallbackOptionsType.
+      pub const fn new(
+        return_info: CTypeInfo,
+        arg_info: &[CTypeInfo],
+        repr: Int64Representation,
+      ) -> Self { /* ... */ }
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="CTypeInfo and Type">
+    Describes a single argument or return type.
+
+    ```rust
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct CTypeInfo(v8_CTypeInfo);
+
+    impl CTypeInfo {
+      pub const fn new(r#type: Type, flags: Flags) -> Self { /* ... */ }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(u8)]
+    pub enum Type {
+      Void,
+      Bool,
+      Uint8,
+      Int32,
+      Uint32,
+      Int64,
+      Uint64,
+      Float32,
+      Float64,
+      Pointer,
+      V8Value,
+      SeqOneByteString,
+      ApiObject,
+      Any,
+      CallbackOptions, // special — must be last argument if present
+    }
+    ```
+
+    Convert a `Type` directly to a `CTypeInfo` with no flags:
+
+    ```rust
+    let return_type: CTypeInfo = Type::Int32.as_info();
+    // equivalent to:
+    let return_type: CTypeInfo = CTypeInfo::new(Type::Int32, Flags::empty());
+    ```
+  </Accordion>
+
+  <Accordion title="Flags">
+    Modifiers that apply additional constraints to a type:
+
+    ```rust
+    bitflags::bitflags! {
+      pub struct Flags: u8 {
+        /// Must be an ArrayBuffer or TypedArray
+        const AllowShared = /* ... */;
+        /// T must be integral — enforce range
+        const EnforceRange = /* ... */;
+        /// T must be integral — clamp to range
+        const Clamp = /* ... */;
+        /// T must be float or double — no infinities or NaN
+        const IsRestricted = /* ... */;
+      }
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="Int64Representation">
+    Controls how JavaScript represents 64-bit integers when calling a fast function:
+
+    ```rust
+    #[derive(Clone, Copy)]
+    #[repr(u8)]
+    pub enum Int64Representation {
+      /// JavaScript numbers (lossy above 2^53)
+      Number,
+      /// JavaScript BigInts (lossless)
+      BigInt,
+    }
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Defining a fast function
+
+<Steps>
+  <Step title="Write the fast implementation">
+    The fast function must be a bare `extern "C"` function with unboxed arguments. The first parameter is always a `*mut v8::Object` (the receiver). Additional arguments follow in order.
+
+    ```rust
+    unsafe extern "C" fn fast_add(
+      _receiver: *mut v8::Object,
+      a: i32,
+      b: i32,
+    ) -> i32 {
+      a + b
+    }
+    ```
+  </Step>
+
+  <Step title="Declare the type signature">
+    Describe every argument and the return type using `CTypeInfo`. These must be `const` so they can live for `'static`.
+
+    ```rust
+    use v8::fast_api::{CFunction, CFunctionInfo, CTypeInfo, Flags, Int64Representation, Type};
+    use std::ffi::c_void;
+
+    static ARG_INFO: &[CTypeInfo] = &[
+      Type::V8Value.as_info(), // receiver (always first)
+      Type::Int32.as_info(),   // a: i32
+      Type::Int32.as_info(),   // b: i32
+    ];
+
+    static FAST_ADD_INFO: CFunctionInfo = CFunctionInfo::new(
+      Type::Int32.as_info(),       // return type
+      ARG_INFO,
+      Int64Representation::Number,
+    );
+
+    static FAST_ADD: CFunction = CFunction::new(
+      fast_add as *const c_void,
+      &FAST_ADD_INFO,
+    );
+    ```
+  </Step>
+
+  <Step title="Attach to a FunctionTemplate">
+    Pass the `CFunction` to `FunctionTemplate::new_with_c_function`. V8 will call the fast path when TurboFan has compiled the call site and all types match; otherwise it falls through to the slow-path callback.
+
+    ```rust
+    fn slow_add(
+      scope: &mut v8::HandleScope,
+      args: v8::FunctionCallbackArguments,
+      mut rv: v8::ReturnValue,
+    ) {
+      let a = args.get(0).int32_value(scope).unwrap_or(0);
+      let b = args.get(1).int32_value(scope).unwrap_or(0);
+      rv.set_int32(a + b);
+    }
+
+    let templ = v8::FunctionTemplate::new_with_c_function(
+      scope,
+      slow_add,
+      &FAST_ADD,
+    );
+    ```
+  </Step>
+</Steps>
+
+## Using `FastApiCallbackOptions`
+
+If your fast function needs access to the isolate or the template data value, add a `&mut FastApiCallbackOptions` as the **last** argument and annotate it with `Type::CallbackOptions`:
+
+```rust
+use v8::fast_api::FastApiCallbackOptions;
+
+unsafe extern "C" fn fast_with_options(
+  _receiver: *mut v8::Object,
+  x: f64,
+  options: &mut FastApiCallbackOptions,
+) -> f64 {
+  // Access the isolate — unsafe because lifetime is not tracked by Rust.
+  let _isolate = unsafe { options.isolate_unchecked() };
+  // Access the FunctionTemplate data value.
+  let _data = &options.data;
+  x * 2.0
+}
+```
+
+Declare it in the signature with the special `CallbackOptions` type variant (value `255`):
+
+```rust
+static ARG_INFO_WITH_OPTS: &[CTypeInfo] = &[
+  Type::V8Value.as_info(),          // receiver
+  Type::Float64.as_info(),          // x: f64
+  CTypeInfo::new(Type::CallbackOptions, Flags::empty()), // options (must be last)
+];
+```
+
+## Handling strings with `FastApiOneByteString`
+
+For fast-path string arguments, use the `SeqOneByteString` type and `FastApiOneByteString` in Rust:
+
+```rust
+use v8::fast_api::FastApiOneByteString;
+
+unsafe extern "C" fn fast_strlen(
+  _receiver: *mut v8::Object,
+  s: &FastApiOneByteString,
+) -> u32 {
+  s.as_bytes().len() as u32
+}
+```
+
+```rust
+impl FastApiOneByteString {
+  pub fn as_bytes(&self) -> &[u8] {
+    // Returns an empty slice if the internal pointer is null.
+    if self.data.is_null() {
+      return &mut [];
+    }
+    unsafe { std::slice::from_raw_parts(self.data as _, self.length as usize) }
+  }
+}
+```
+
+<Tip>
+  `FastApiOneByteString` only covers Latin-1 (one-byte) strings. Two-byte (UTF-16) strings fall back to the slow path automatically. Always provide a correct slow-path fallback.
+</Tip>

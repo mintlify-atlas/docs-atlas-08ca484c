@@ -1,0 +1,397 @@
+---
+title: "Values and Types"
+description: "Explore the V8 value type hierarchy in rusty_v8, learn how to create values, check their types, and safely downcast between them using try_cast and cast."
+---
+
+Every JavaScript value in rusty_v8 is represented as a `Local<T>` where `T` is a Rust type in V8's class hierarchy. The root of the hierarchy is `Value`. All other types derive from it, giving you both a unified interface for type checking and specialized APIs on the concrete types.
+
+## Type hierarchy
+
+```
+Data
+└── Value
+    ├── Primitive
+    │   ├── Boolean
+    │   ├── Name
+    │   │   ├── String
+    │   │   └── Symbol
+    │   └── Number
+    │       ├── Integer
+    │       │   ├── Int32
+    │       │   └── Uint32
+    │       └── BigInt
+    └── Object
+        ├── Array
+        ├── Function
+        ├── Promise
+        ├── Map
+        ├── Set
+        ├── RegExp
+        ├── Date
+        └── ... (many more)
+```
+
+---
+
+## Checking types
+
+All type checks are methods on `Value`. They mirror JavaScript's `typeof` and `instanceof` semantics:
+
+```rust
+let value: v8::Local<'_, v8::Value> = /* ... */;
+
+value.is_undefined()       // === undefined
+value.is_null()            // === null
+value.is_null_or_undefined()
+value.is_boolean()         // typeof === 'boolean'
+value.is_string()          // typeof === 'string' (primitive string)
+value.is_symbol()          // typeof === 'symbol'
+value.is_number()          // typeof === 'number'
+value.is_big_int()         // typeof === 'bigint'
+value.is_function()
+value.is_array()
+value.is_object()
+value.is_promise()
+value.is_map()
+value.is_set()
+value.is_reg_exp()
+value.is_date()
+value.is_array_buffer()
+value.is_typed_array()
+```
+
+Note the distinction for boolean primitives:
+
+```rust
+// is_true() / is_false() check value === true / value === false
+value.is_true()
+value.is_false()
+
+// is_boolean() checks typeof value === 'boolean' (includes both true and false)
+value.is_boolean()
+```
+
+---
+
+## Downcasting
+
+You can safely narrow a `Local<Value>` to a more specific type using `try_cast` (returns `Result`) or `cast` (panics on failure).
+
+```rust
+// Safe downcast — returns Result
+if let Ok(s) = value.try_cast::<v8::String>() {
+    println!("string: {}", s.to_rust_string_lossy(scope));
+}
+
+// Panicking downcast — use only when the type is certain
+let n: v8::Local<'_, v8::Number> = value.cast::<v8::Number>();
+println!("number: {}", n.value());
+```
+
+The typical pattern for handling unknown values:
+
+```rust
+fn print_value(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<v8::Value>) {
+    if value.is_string() {
+        let s = value.cast::<v8::String>();
+        println!("string: {}", s.to_rust_string_lossy(scope));
+    } else if value.is_number() {
+        let n = value.cast::<v8::Number>();
+        println!("number: {}", n.value());
+    } else if value.is_null() {
+        println!("null");
+    } else if value.is_undefined() {
+        println!("undefined");
+    } else {
+        println!("other: {}", value.type_repr());
+    }
+}
+```
+
+---
+
+## Value types reference
+
+<AccordionGroup>
+  <Accordion title="Primitives: null and undefined">
+    `null` and `undefined` are created without a `HandleScope`-requiring scope — they only need access to an `Isolate`:
+
+    ```rust
+    let null_val: v8::Local<'_, v8::Primitive> = v8::null(scope);
+    let undef_val: v8::Local<'_, v8::Primitive> = v8::undefined(scope);
+    ```
+
+    Type checks:
+
+    ```rust
+    value.is_null()            // true for null
+    value.is_undefined()       // true for undefined
+    value.is_null_or_undefined() // true for either
+    ```
+  </Accordion>
+
+  <Accordion title="Boolean">
+    ```rust
+    pub fn new<'s, R: AsRef<Isolate>>(scope: &R, value: bool) -> Local<'s, Boolean>
+    ```
+
+    Creation:
+
+    ```rust
+    let t = v8::Boolean::new(scope, true);
+    let f = v8::Boolean::new(scope, false);
+    ```
+
+    Conversion from any `Value`:
+
+    ```rust
+    // Equivalent to Boolean(value) in JS — never fails
+    let b: v8::Local<'_, v8::Boolean> = value.to_boolean(scope);
+
+    // Raw boolean (equivalent to !!value in JS)
+    let raw: bool = value.boolean_value(scope);
+    ```
+
+    Type check: `value.is_boolean()`
+  </Accordion>
+
+  <Accordion title="Number, Integer, Int32, Uint32">
+    **`Number`** — IEEE 754 double:
+
+    ```rust
+    pub fn new<'s>(scope: &PinScope<'s, '_, ()>, value: f64) -> Local<'s, Number>
+    pub fn value(&self) -> f64
+    ```
+
+    ```rust
+    let n = v8::Number::new(scope, 3.14);
+    println!("{}", n.value()); // 3.14
+    ```
+
+    **`Integer`** — signed 32-bit integer stored as a V8 SMI (small integer):
+
+    ```rust
+    pub fn new<'s>(scope: &PinScope<'s, '_, ()>, value: i32) -> Local<'s, Integer>
+    pub fn new_from_unsigned<'s>(scope: &PinScope<'s, '_, ()>, value: u32) -> Local<'s, Integer>
+    pub fn value(&self) -> i64
+    ```
+
+    ```rust
+    let i = v8::Integer::new(scope, 42);
+    let u = v8::Integer::new_from_unsigned(scope, 100u32);
+    ```
+
+    **`Int32`** and **`Uint32`** are narrower integer views, obtained by conversion:
+
+    ```rust
+    let i32_val = value.to_int32(scope)?;   // Option<Local<Int32>>
+    let u32_val = value.to_uint32(scope)?;  // Option<Local<Uint32>>
+    println!("{}", i32_val.value()); // i32
+    println!("{}", u32_val.value()); // u32
+    ```
+
+    Type checks: `value.is_number()`, `value.is_int32()`, `value.is_uint32()`
+
+    Value extraction from any `Value`:
+
+    ```rust
+    let f: Option<f64> = value.number_value(scope);
+    let i: Option<i64> = value.integer_value(scope);
+    ```
+  </Accordion>
+
+  <Accordion title="String">
+    V8 strings are **UTF-16 internally** but rusty_v8 provides convenient UTF-8 helpers.
+
+    **Creation:**
+
+    ```rust
+    // From a &str (UTF-8) — the most common way
+    pub fn new<'s>(scope: &PinScope<'s, '_, ()>, value: &str) -> Option<Local<'s, String>>
+
+    // From a raw UTF-8 byte slice with explicit type
+    pub fn new_from_utf8<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        buffer: &[u8],
+        new_type: NewStringType,
+    ) -> Option<Local<'s, String>>
+    ```
+
+    ```rust
+    let s = v8::String::new(scope, "Hello, world!").unwrap();
+    let empty = v8::String::empty(scope);
+    ```
+
+    Returns `None` only when the string length exceeds `String::MAX_LENGTH`.
+
+    **Reading:**
+
+    ```rust
+    // Convenient lossy UTF-8 conversion
+    let rust_str: std::string::String = s.to_rust_string_lossy(scope);
+
+    // Raw length in UTF-16 code units
+    let len: i32 = s.length();
+
+    // Length in UTF-8 bytes
+    let utf8_len: i32 = s.utf8_length(scope);
+    ```
+
+    **Conversion from any `Value`:**
+
+    ```rust
+    let s: Option<v8::Local<'_, v8::String>> = value.to_string(scope);
+    let rust: std::string::String = value.to_rust_string_lossy(scope);
+    ```
+
+    Type check: `value.is_string()`
+
+    <Note>
+      `NewStringType::Normal` (the default) creates an ordinary heap-allocated string. `NewStringType::Internalized` creates an interned (de-duplicated) string, which is faster for repeated property-name lookups.
+    </Note>
+  </Accordion>
+
+  <Accordion title="Symbol">
+    Symbols are unique, non-string property keys.
+
+    Type check: `value.is_symbol()`
+
+    ```rust
+    // Example: check and downcast
+    if value.is_symbol() {
+        let sym = value.cast::<v8::Symbol>();
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="BigInt">
+    Arbitrary-precision integers, corresponding to the JavaScript `BigInt` type.
+
+    Type check: `value.is_big_int()`
+
+    Conversion from any `Value` (requires an active context):
+
+    ```rust
+    let bigint: Option<v8::Local<'_, v8::BigInt>> = value.to_big_int(scope);
+    ```
+  </Accordion>
+
+  <Accordion title="Object">
+    Objects are key-value stores. `Array`, `Function`, `Promise`, and most other complex types extend `Object`.
+
+    ```rust
+    let obj = v8::Object::new(scope);
+
+    // Set a property
+    let key = v8::String::new(scope, "answer").unwrap();
+    let val = v8::Number::new(scope, 42.0);
+    obj.set(scope, key.into(), val.into());
+
+    // Get a property
+    let result = obj.get(scope, key.into());
+    ```
+
+    Type check: `value.is_object()`
+
+    Downcasting to Object:
+
+    ```rust
+    let obj: Option<v8::Local<'_, v8::Object>> = value.to_object(scope);
+    ```
+  </Accordion>
+
+  <Accordion title="Array">
+    JavaScript arrays.
+
+    ```rust
+    let arr = v8::Array::new(scope, 3); // length = 3
+    ```
+
+    Type check: `value.is_array()`
+
+    <Note>
+      `value.is_array()` returns `false` for `Proxy` objects that wrap arrays. Use `instanceof Array` in JS if you need proxy-transparent detection.
+    </Note>
+  </Accordion>
+
+  <Accordion title="Function">
+    JavaScript functions.
+
+    Type check: `value.is_function()`
+
+    Additional refinements:
+    - `value.is_async_function()` — `async function`
+    - `value.is_generator_function()` — `function*`
+
+    Downcasting and calling:
+
+    ```rust
+    if let Ok(func) = value.try_cast::<v8::Function>() {
+        let recv = v8::undefined(scope);
+        let args = [];
+        let result = func.call(scope, recv.into(), &args);
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="Promise">
+    JavaScript `Promise` objects.
+
+    Type check: `value.is_promise()`
+
+    ```rust
+    if let Ok(promise) = value.try_cast::<v8::Promise>() {
+        match promise.state() {
+            v8::PromiseState::Pending => println!("pending"),
+            v8::PromiseState::Fulfilled => {
+                let result = promise.result(scope);
+            }
+            v8::PromiseState::Rejected => {
+                let reason = promise.result(scope);
+            }
+        }
+    }
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Type conversion methods on `Value`
+
+These methods perform JavaScript coercions and require an active context:
+
+| Method | Return type | Notes |
+|---|---|---|
+| `to_string(scope)` | `Option<Local<String>>` | Calls `ToString()` in JS |
+| `to_number(scope)` | `Option<Local<Number>>` | Calls `ToNumber()` in JS |
+| `to_integer(scope)` | `Option<Local<Integer>>` | Calls `ToInteger()` in JS |
+| `to_int32(scope)` | `Option<Local<Int32>>` | Calls `ToInt32()` in JS |
+| `to_uint32(scope)` | `Option<Local<Uint32>>` | Calls `ToUint32()` in JS |
+| `to_big_int(scope)` | `Option<Local<BigInt>>` | Calls `ToBigInt()` in JS |
+| `to_object(scope)` | `Option<Local<Object>>` | Calls `ToObject()` in JS |
+| `to_boolean(scope)` | `Local<Boolean>` | Calls `ToBoolean()` — never fails |
+| `to_rust_string_lossy(scope)` | `std::string::String` | Convenience; never fails |
+| `number_value(scope)` | `Option<f64>` | Raw number extraction |
+| `integer_value(scope)` | `Option<i64>` | Raw integer extraction |
+| `boolean_value(scope)` | `bool` | Raw boolean extraction |
+| `type_of(scope)` | `Local<String>` | Returns `typeof value` as a V8 string |
+| `type_repr()` | `&'static str` | Human-readable type name, no scope needed |
+
+---
+
+## Equality
+
+```rust
+// Strict equality (===)
+value_a.strict_equals(value_b)
+
+// SameValue (Object.is)
+value_a.same_value(value_b)
+
+// SameValueZero (used by Map/Set — NaN === NaN, -0 === 0)
+value_a.same_value_zero(value_b)
+
+// instanceof
+value.instance_of(scope, constructor_object)
+```

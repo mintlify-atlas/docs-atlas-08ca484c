@@ -1,0 +1,235 @@
+---
+title: "V8 Inspector"
+description: "Integrate the V8 Inspector protocol for debugging JavaScript."
+---
+
+The V8 Inspector API lets you connect external debuggers — Chrome DevTools, VS Code, or any CDP-compatible tool — to a running V8 isolate. It is the same protocol used by Node.js's `--inspect` flag.
+
+<Warning>
+  This is a low-level API with minimal documentation upstream. Implementing a full inspector integration requires understanding the [Chrome DevTools Protocol (CDP)](https://chromedevtools.github.io/debugger-protocol-viewer/tot/). For reference implementations see [Node.js inspector_agent.cc](https://github.com/nodejs/node/blob/v13.7.0/src/inspector_agent.cc) and the [Deno inspector](https://github.com/denoland/deno/blob/v0.38.0/cli/inspector.rs).
+</Warning>
+
+## Architecture overview
+
+The inspector stack has three layers you control:
+
+| Your type | Implements | Role |
+|---|---|---|
+| `V8InspectorClient` impl | `V8InspectorClientImpl` trait | Drives the isolate's message loop when paused; receives console API messages |
+| `Channel` impl | `ChannelImpl` trait | Transport layer — sends CDP JSON messages to the connected debugger |
+| `V8Inspector` | (opaque) | Owns the inspector state; connects clients and sessions |
+
+A `V8InspectorSession` is created per connection and is the handle through which you dispatch incoming CDP messages from the debugger to V8.
+
+## Key types
+
+<AccordionGroup>
+  <Accordion title="V8InspectorClientImpl trait">
+    Implement this trait to hook into V8's pause/resume lifecycle and receive console output.
+
+    ```rust
+    pub trait V8InspectorClientImpl {
+      fn run_message_loop_on_pause(&self, context_group_id: i32) {}
+      fn quit_message_loop_on_pause(&self) {}
+      fn run_if_waiting_for_debugger(&self, context_group_id: i32) {}
+
+      fn generate_unique_id(&self) -> i64 {
+        0 // 0 = let V8 pick a unique id itself
+      }
+
+      fn console_api_message(
+        &self,
+        context_group_id: i32,
+        level: i32,
+        message: &StringView,
+        url: &StringView,
+        line_number: u32,
+        column_number: u32,
+        stack_trace: &mut V8StackTrace,
+      ) {}
+
+      fn ensure_default_context_in_group(
+        &self,
+        context_group_id: i32,
+      ) -> Option<Local<'_, Context>> {
+        None
+      }
+    }
+    ```
+
+    All methods have default no-op implementations, so you only need to override what you use.
+  </Accordion>
+
+  <Accordion title="ChannelImpl trait">
+    Implement this trait to receive serialised CDP protocol messages from V8 and forward them to the debugger over your transport (WebSocket, pipe, etc.).
+
+    ```rust
+    pub trait ChannelImpl {
+      fn send_response(&self, call_id: i32, message: UniquePtr<StringBuffer>);
+      fn send_notification(&self, message: UniquePtr<StringBuffer>);
+      fn flush_protocol_notifications(&self);
+    }
+    ```
+
+    `StringBuffer::string()` returns a `StringView` which can be either UTF-8 or UTF-16. In practice CDP messages are UTF-8.
+  </Accordion>
+
+  <Accordion title="V8Inspector">
+    The central inspector object. Create one per isolate, register your contexts with it, and use it to open sessions.
+
+    ```rust
+    // Create the inspector, passing ownership of the client.
+    let inspector = v8::inspector::V8Inspector::create(isolate, client);
+
+    // Register a context so the debugger can see it.
+    inspector.context_created(
+      context,
+      /* context_group_id */ 1,
+      StringView::from(b"main"),
+      StringView::empty(),
+    );
+    ```
+  </Accordion>
+
+  <Accordion title="V8InspectorSession">
+    Represents a single debugger connection. Dispatch incoming CDP messages through it.
+
+    ```rust
+    let session = inspector.connect(
+      /* context_group_id */ 1,
+      channel,
+      StringView::empty(),                              // initial state
+      V8InspectorClientTrustLevel::FullyTrusted,
+    );
+
+    // Forward a CDP message received from the debugger:
+    let msg = br#"{"id":1,"method":"Debugger.enable"}"#;
+    session.dispatch_protocol_message(StringView::from(&msg[..]));
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Setup pattern
+
+<Steps>
+  <Step title="Implement your client and channel">
+    ```rust
+    use v8::inspector::{
+      Channel, ChannelImpl, StringBuffer, StringView, UniquePtr,
+      V8InspectorClient, V8InspectorClientImpl, V8StackTrace,
+    };
+
+    struct MyClient;
+
+    impl V8InspectorClientImpl for MyClient {
+      fn run_message_loop_on_pause(&self, _context_group_id: i32) {
+        // Block here processing incoming messages until
+        // quit_message_loop_on_pause is called.
+      }
+
+      fn quit_message_loop_on_pause(&self) {
+        // Signal the message loop above to exit.
+      }
+    }
+
+    struct MyChannel {
+      // e.g. a Sender<String> to push messages over a WebSocket
+    }
+
+    impl ChannelImpl for MyChannel {
+      fn send_response(&self, _call_id: i32, mut message: UniquePtr<StringBuffer>) {
+        if let Some(buf) = message.as_mut() {
+          let view = buf.string();
+          // forward the UTF-8/UTF-16 StringView to your transport
+          println!("response: {view}");
+        }
+      }
+
+      fn send_notification(&self, mut message: UniquePtr<StringBuffer>) {
+        if let Some(buf) = message.as_mut() {
+          println!("notification: {}", buf.string());
+        }
+      }
+
+      fn flush_protocol_notifications(&self) {}
+    }
+    ```
+  </Step>
+
+  <Step title="Create the inspector and register the context">
+    ```rust
+    let client = V8InspectorClient::new(Box::new(MyClient));
+    let mut inspector = v8::inspector::V8Inspector::create(isolate, client);
+
+    // Register the context. The debugger will list it as a target.
+    inspector.context_created(
+      context,
+      1,
+      StringView::from(b"main context"),
+      StringView::empty(),
+    );
+    ```
+  </Step>
+
+  <Step title="Open a session and start dispatching messages">
+    ```rust
+    let channel = Channel::new(Box::new(MyChannel {}));
+    let session = inspector.connect(
+      1,
+      channel,
+      StringView::empty(),
+      v8::inspector::V8InspectorClientTrustLevel::FullyTrusted,
+    );
+
+    // When a message arrives from the debugger:
+    let incoming = br#"{"id":1,"method":"Runtime.enable"}"#;
+    session.dispatch_protocol_message(StringView::from(&incoming[..]));
+    ```
+  </Step>
+
+  <Step title="Trigger a breakpoint pause">
+    ```rust
+    // Schedule a pause before the next JS statement executes.
+    session.schedule_pause_on_next_statement(
+      StringView::from(b"debugger"),
+      StringView::from(b"Paused on debugger statement"),
+    );
+    ```
+
+    V8 will then call `run_message_loop_on_pause` on your client. Process messages there until `quit_message_loop_on_pause` is called.
+  </Step>
+
+  <Step title="Deregister the context on teardown">
+    ```rust
+    inspector.context_destroyed(context);
+    ```
+  </Step>
+</Steps>
+
+## `StringView` and `StringBuffer`
+
+CDP messages are exchanged as `StringView` (a borrowed UTF-8 or UTF-16 slice) and `StringBuffer` (an owned copy). To construct a buffer from a Rust byte slice:
+
+```rust
+let view = v8::inspector::StringView::from(b"hello");
+let buf = v8::inspector::StringBuffer::create(view);
+// buf: UniquePtr<StringBuffer>
+```
+
+`StringView` can be constructed from `&[u8]` (Latin-1/UTF-8) or `&[u16]` (UTF-16):
+
+```rust
+// UTF-8
+let v: StringView = StringView::from(&b"Runtime.enable"[..]);
+
+// UTF-16
+let utf16: Vec<u16> = "Runtime.enable".encode_utf16().collect();
+let v: StringView = StringView::from(utf16.as_slice());
+```
+
+## Further reading
+
+- [V8 Inspector from an embedder's standpoint](https://medium.com/@hyperandroid/v8-inspector-from-an-embedder-standpoint-7f9c0472e2b7)
+- [V8 inspector documentation](https://v8.dev/docs/inspector)
+- [Chrome DevTools Protocol viewer](https://chromedevtools.github.io/debugger-protocol-viewer/tot/)
+- [V8 inspector C++ header](https://cs.chromium.org/chromium/src/v8/include/v8-inspector.h)

@@ -1,0 +1,141 @@
+---
+title: "Error Handling"
+description: "Catch JavaScript exceptions with TryCatch and throw errors from Rust."
+---
+
+JavaScript exceptions in rusty_v8 are surfaced in two ways: functions like `Script::run` return `None` when an exception is thrown, and you can use `TryCatch` to capture and inspect the exception.
+
+## Using TryCatch
+
+Wrap a scope with `TryCatch` to catch any JavaScript exception thrown within that scope:
+
+```rust
+let try_catch = &mut v8::TryCatch::new(scope);
+
+let code = v8::String::new(try_catch, "throw new Error('oops')").unwrap();
+let script = v8::Script::compile(try_catch, code, None).unwrap();
+let result = script.run(try_catch);
+
+if try_catch.has_caught() {
+  let exception = try_catch.exception().unwrap();
+  let msg = exception
+    .to_string(try_catch)
+    .unwrap()
+    .to_rust_string_lossy(try_catch);
+  eprintln!("Caught: {msg}");
+}
+```
+
+<Note>
+  `TryCatch` must be created on the stack and used as a scope — pass `try_catch` wherever you'd pass a regular scope reference.
+</Note>
+
+## TryCatch methods
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `has_caught()` | `bool` | Whether an exception is pending |
+| `exception()` | `Option<Local<Value>>` | The thrown exception value |
+| `message()` | `Option<Local<Message>>` | Detailed error message with source info |
+| `stack_trace(scope)` | `Option<Local<Value>>` | The stack trace as a string |
+| `rethrow()` | `Option<Local<Value>>` | Re-throw the caught exception |
+| `reset()` | — | Clear the caught exception |
+| `has_terminated()` | `bool` | Whether execution was terminated |
+| `can_continue()` | `bool` | Whether execution can continue |
+
+## Detailed error information with Message
+
+The `Message` type gives you source location details:
+
+```rust
+if let Some(message) = try_catch.message() {
+  let filename = message
+    .get_script_resource_name(try_catch)
+    .and_then(|v| v.to_string(try_catch))
+    .map(|s| s.to_rust_string_lossy(try_catch))
+    .unwrap_or_default();
+
+  let line = message.get_line_number(try_catch).unwrap_or(0);
+  let col_start = message.get_start_column();
+  let col_end = message.get_end_column();
+
+  let source_line = message
+    .get_source_line(try_catch)
+    .map(|s| s.to_rust_string_lossy(try_catch))
+    .unwrap_or_default();
+
+  eprintln!("{filename}:{line}:{col_start}: {source_line}");
+}
+```
+
+## Stack traces
+
+```rust
+if let Some(trace) = try_catch.stack_trace(scope) {
+  let trace_str = trace
+    .to_string(scope)
+    .unwrap()
+    .to_rust_string_lossy(scope);
+  eprintln!("{trace_str}");
+}
+```
+
+You can also enable automatic stack trace capture for uncaught exceptions:
+
+```rust
+isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
+```
+
+## Throwing exceptions from Rust
+
+To throw a JavaScript exception from a callback, use `scope.throw_exception(exception)` after creating the exception value:
+
+```rust
+fn my_callback(
+  scope: &mut v8::PinScope,
+  args: v8::FunctionCallbackArguments,
+  mut _retval: v8::ReturnValue,
+) {
+  // Throw a TypeError from Rust
+  let msg = v8::String::new(scope, "invalid argument").unwrap();
+  let exception = v8::Exception::type_error(scope, msg);
+  scope.throw_exception(exception);
+}
+```
+
+## Exception constructors
+
+rusty_v8 provides helpers matching the standard JavaScript error types:
+
+```rust
+let msg = v8::String::new(scope, "something went wrong").unwrap();
+
+let err = v8::Exception::error(scope, msg);        // new Error(...)
+let err = v8::Exception::type_error(scope, msg);   // new TypeError(...)
+let err = v8::Exception::range_error(scope, msg);  // new RangeError(...)
+let err = v8::Exception::syntax_error(scope, msg); // new SyntaxError(...)
+let err = v8::Exception::reference_error(scope, msg); // new ReferenceError(...)
+```
+
+## Catching errors in script execution
+
+A common pattern is a helper that runs a script and returns a `Result`:
+
+```rust
+fn execute<'s>(
+  scope: &mut v8::PinScope<'s>,
+  source: &str,
+) -> Result<v8::Local<'s, v8::Value>, String> {
+  let try_catch = &mut v8::TryCatch::new(scope);
+  let code = v8::String::new(try_catch, source).unwrap();
+  let script = v8::Script::compile(try_catch, code, None)
+    .ok_or_else(|| {
+      let e = try_catch.exception().unwrap();
+      e.to_string(try_catch).unwrap().to_rust_string_lossy(try_catch)
+    })?;
+  script.run(try_catch).ok_or_else(|| {
+    let e = try_catch.exception().unwrap();
+    e.to_string(try_catch).unwrap().to_rust_string_lossy(try_catch)
+  })
+}
+```

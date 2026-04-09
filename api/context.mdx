@@ -1,0 +1,213 @@
+---
+title: "Context"
+description: "Isolated execution environments for JavaScript."
+---
+
+A `Context` is an isolated JavaScript execution environment. Each context has its own set of built-in objects (`Object`, `Array`, `Promise`, …) and its own global object. Code compiled in one context can only run in that context, or in a context explicitly activated with `ContextScope`.
+
+---
+
+## Creating a context
+
+```rust
+impl Context {
+    pub fn new<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        options: ContextOptions,
+    ) -> Local<'s, Context>;
+}
+```
+
+`ContextOptions` is `Default`, so you can pass `Default::default()` for a plain context with no customization:
+
+```rust
+let ctx = Context::new(&scope, Default::default());
+```
+
+### `ContextOptions`
+
+```rust
+#[derive(Default)]
+pub struct ContextOptions<'s> {
+    /// An ObjectTemplate to use as the template for the global object.
+    pub global_template: Option<Local<'s, ObjectTemplate>>,
+
+    /// Reuse an existing global object from a previous context with the same
+    /// global_template. The global object's state is fully reset.
+    pub global_object: Option<Local<'s, Value>>,
+
+    /// A custom MicrotaskQueue. If None, the isolate's default queue is used.
+    pub microtask_queue: Option<*mut MicrotaskQueue>,
+}
+```
+
+---
+
+## Accessing the global object
+
+```rust
+impl Context {
+    /// Returns the global proxy object (thin wrapper over the actual global).
+    pub fn global<'s>(&self, scope: &PinScope<'s, '_, ()>) -> Local<'s, Object>;
+}
+```
+
+<Note>
+The returned object is a **proxy**. Its prototype points to the true context global. This indirection exists for security reasons. Avoid modifying the proxy's prototype.
+</Note>
+
+---
+
+## Restoring a context from a snapshot
+
+```rust
+impl Context {
+    pub fn from_snapshot<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        context_snapshot_index: usize,
+        options: ContextOptions,
+    ) -> Option<Local<'s, Context>>;
+}
+```
+
+---
+
+## Typed slot storage (embedder data)
+
+Contexts provide a typed slot API for associating arbitrary Rust values with a context. Exactly one value of each type `T` can be stored. Values are dropped when the context is garbage-collected.
+
+```rust
+impl Context {
+    /// Store a value. Returns the previously stored value of type T, if any.
+    pub fn set_slot<T: 'static>(&self, value: Rc<T>) -> Option<Rc<T>>;
+
+    /// Retrieve the stored value of type T.
+    pub fn get_slot<T: 'static>(&self) -> Option<Rc<T>>;
+
+    /// Remove and return the stored value of type T.
+    pub fn remove_slot<T: 'static>(&self) -> Option<Rc<T>>;
+
+    /// Remove all stored slots. Required before taking a V8 snapshot.
+    pub fn clear_all_slots(&self);
+}
+```
+
+```rust
+struct MyState {
+    counter: u32,
+}
+
+// Store
+ctx.set_slot(Rc::new(MyState { counter: 0 }));
+
+// Retrieve (inside a callback or other scope where `ctx` is available)
+if let Some(state) = ctx.get_slot::<MyState>() {
+    println!("counter = {}", state.counter);
+}
+```
+
+<Warning>
+`set_slot` stores values keyed by `TypeId`. Calling `set_slot` with the same type `T` again will replace the previous value, returning the old one.
+</Warning>
+
+---
+
+## Raw embedder data fields
+
+For interop with embedder APIs that use indexed embedder data directly:
+
+```rust
+impl Context {
+    /// Store a V8 value at embedder data slot `slot`.
+    pub fn set_embedder_data(&self, slot: i32, data: Local<'_, Value>);
+
+    /// Retrieve the V8 value at embedder data slot `slot`.
+    pub fn get_embedder_data<'s>(
+        &self,
+        scope: &PinScope<'s, '_, ()>,
+        slot: i32,
+    ) -> Option<Local<'s, Value>>;
+
+    /// Store an aligned raw pointer at embedder data slot `slot`.
+    pub unsafe fn set_aligned_pointer_in_embedder_data(
+        &self,
+        slot: i32,
+        data: *mut c_void,
+    );
+
+    /// Retrieve an aligned raw pointer from embedder data slot `slot`.
+    pub fn get_aligned_pointer_from_embedder_data(&self, slot: i32) -> *mut c_void;
+}
+```
+
+<Note>
+Slot index 0 is reserved for Chrome's debugger. Use slot ≥ 1 for custom embedder data.
+</Note>
+
+---
+
+## Security tokens
+
+Two contexts that share the same security token are allowed to access each other's objects:
+
+```rust
+impl Context {
+    pub fn get_security_token<'s>(
+        &self,
+        scope: &PinScope<'s, '_, ()>,
+    ) -> Local<'s, Value>;
+
+    pub fn set_security_token(&self, token: Local<Value>);
+
+    /// Revert to V8's default (unique per context) security token.
+    pub fn use_default_security_token(&self);
+}
+```
+
+---
+
+## Code generation from strings
+
+Controls whether `eval()` and `new Function()` are allowed:
+
+```rust
+impl Context {
+    pub fn set_allow_generation_from_strings(&self, allow: bool);
+    pub fn is_code_generation_from_strings_allowed(&self) -> bool;
+}
+```
+
+---
+
+## Microtask queue
+
+```rust
+impl Context {
+    pub fn get_microtask_queue(&self) -> &MicrotaskQueue;
+    pub fn set_microtask_queue(&self, microtask_queue: &MicrotaskQueue);
+}
+```
+
+---
+
+## Full example
+
+```rust
+// Create isolate and initial handle scope
+let mut isolate = v8::Isolate::new(Default::default());
+let scope = std::pin::pin!(HandleScope::new(&mut isolate));
+let mut scope = scope.init();
+
+// Create context
+let ctx = Context::new(&scope, Default::default());
+
+// Attach embedder state
+ctx.set_slot(Rc::new(MyState { counter: 0 }));
+
+// Enter context
+let mut ctx_scope = ContextScope::new(&mut scope, ctx);
+
+// Now ctx_scope deref's to PinScope — create objects, run scripts, etc.
+let result = Script::compile(&ctx_scope, source, None)
+    .and_then(|s| s.run(&ctx_scope));
+```

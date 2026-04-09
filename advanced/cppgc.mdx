@@ -1,0 +1,227 @@
+---
+title: "C++ Garbage Collector (cppgc)"
+description: "Use cppgc to manage Rust objects within V8's garbage collector."
+---
+
+cppgc is V8's C++ garbage collector for embedder-owned objects. It lets you allocate Rust structs on a managed heap that V8 traces and collects, eliminating manual lifetime management for objects that must live alongside JavaScript values.
+
+<Note>
+  cppgc requires calling `v8::cppgc::initialize_process` once per process, before creating any managed heap. This is separate from `v8::V8::initialize`.
+</Note>
+
+## How it works
+
+Objects placed on the cppgc heap are rooted by the garbage collector only as long as they are reachable through:
+
+- A `Persistent<T>` — a GC root that lives until explicitly dropped.
+- A `Member<T>` field inside another `GarbageCollected` object that is itself reachable.
+- A `WeakMember<T>` — like `Member<T>` but does not keep the target alive.
+
+When the GC runs, it calls your `trace` implementation to discover which other managed objects are referenced. Objects that are no longer reachable are dropped and freed.
+
+## Implementing `GarbageCollected`
+
+Every type allocated on the cppgc heap must implement the `GarbageCollected` trait:
+
+```rust
+unsafe impl v8::cppgc::GarbageCollected for MyType {
+  fn trace(&self, visitor: &mut v8::cppgc::Visitor) {
+    // Tell the GC about every Member / WeakMember / TracedReference field.
+    visitor.trace(&self.child);
+  }
+
+  fn get_name(&self) -> &'static std::ffi::CStr {
+    c"MyType"
+  }
+}
+```
+
+<Warning>
+  The `GarbageCollected` impl is `unsafe` because you must correctly trace **all** managed references inside the type. Missing a field will allow the GC to collect live objects, leading to use-after-free.
+</Warning>
+
+## Complete example — string rope
+
+The following is the canonical `cppgc` example from the rusty_v8 repository. It builds a linked list of strings (`Rope`) on a standalone cppgc heap, then triggers garbage collection to observe the lifecycle.
+
+```rust
+struct Rope {
+  part: String,
+  next: v8::cppgc::Member<Rope>,
+}
+
+impl std::fmt::Display for Rope {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "{}", self.part)?;
+    unsafe {
+      // SAFETY: `next` is visited in `trace()`.
+      if let Some(next) = self.next.get() {
+        write!(f, "{next}")?;
+      }
+    }
+    Ok(())
+  }
+}
+
+impl Rope {
+  pub fn new(part: String, next: Option<v8::cppgc::UnsafePtr<Rope>>) -> Rope {
+    let next = match next {
+      Some(p) => v8::cppgc::Member::new(&p),
+      None => v8::cppgc::Member::empty(),
+    };
+    Self { part, next }
+  }
+}
+
+unsafe impl v8::cppgc::GarbageCollected for Rope {
+  fn trace(&self, visitor: &mut v8::cppgc::Visitor) {
+    visitor.trace(&self.next);
+  }
+
+  fn get_name(&self) -> &'static std::ffi::CStr {
+    c"Rope"
+  }
+}
+
+impl Drop for Rope {
+  fn drop(&mut self) {
+    println!("Dropping: {}", self.part);
+  }
+}
+
+fn main() {
+  let platform = v8::new_default_platform(0, false).make_shared();
+  v8::V8::initialize_platform(platform.clone());
+  v8::cppgc::initialize_process(platform.clone());
+  v8::V8::initialize();
+
+  {
+    // Create a managed heap.
+    let heap =
+      v8::cppgc::Heap::create(platform, v8::cppgc::HeapCreateParams::default());
+
+    // Allocate a string rope on the managed heap.
+    let rope = unsafe {
+      v8::cppgc::make_garbage_collected(
+        &heap,
+        Rope::new(
+          String::from("Hello "),
+          Some(v8::cppgc::make_garbage_collected(
+            &heap,
+            Rope::new(String::from("World!"), None),
+          )),
+        ),
+      )
+    };
+
+    println!("{}", unsafe { rope.as_ref() }); // Hello World!
+
+    // Manually trigger garbage collection.
+    heap.enable_detached_garbage_collections_for_testing();
+
+    println!("Collect: MayContainHeapPointers");
+    unsafe {
+      heap.collect_garbage_for_testing(
+        v8::cppgc::EmbedderStackState::MayContainHeapPointers,
+      );
+    }
+
+    // Still live — the stack holds a reference via `rope`.
+    println!("{}", unsafe { rope.as_ref() });
+
+    println!("Collect: NoHeapPointers");
+    unsafe {
+      heap.collect_garbage_for_testing(
+        v8::cppgc::EmbedderStackState::NoHeapPointers,
+      );
+    }
+    // Both Rope nodes are now collected and Drop is called.
+  }
+
+  // Gracefully shut down.
+  unsafe {
+    v8::cppgc::shutdown_process();
+    v8::V8::dispose();
+  }
+  v8::V8::dispose_platform();
+}
+```
+
+## Attaching managed objects to JavaScript objects
+
+You can associate a cppgc-managed Rust object with a V8 `Object` using `Object::wrap`. This is how Deno exposes native resources to JavaScript.
+
+```rust
+unsafe impl v8::cppgc::GarbageCollected for Wrappable {
+  fn trace(&self, _visitor: &mut v8::cppgc::Visitor) {}
+  fn get_name(&self) -> &'static std::ffi::CStr {
+    c"Wrappable"
+  }
+}
+
+const TAG: u16 = 1;
+
+// Inside a function callback:
+let member = unsafe {
+  v8::cppgc::make_garbage_collected(
+    scope.get_cpp_heap().unwrap(),
+    Wrappable { /* ... */ },
+  )
+};
+
+unsafe {
+  v8::Object::wrap::<TAG, Wrappable>(scope, obj, &member);
+}
+```
+
+The object's lifetime is now tied to the JavaScript object — when `obj` becomes unreachable from JavaScript, the GC will collect the `Wrappable` and call its `Drop` implementation.
+
+<Note>
+  To use `Object::wrap`, create the isolate with a cppgc heap attached via `CreateParams::cpp_heap`:
+
+  ```rust
+  let heap = v8::cppgc::Heap::create(
+    platform,
+    v8::cppgc::HeapCreateParams::default(),
+  );
+  let isolate = &mut v8::Isolate::new(
+    v8::CreateParams::default().cpp_heap(heap),
+  );
+  ```
+</Note>
+
+## Reference types
+
+<AccordionGroup>
+  <Accordion title="Member<T>">
+    A strong reference to a garbage-collected object, for use as a **field inside another `GarbageCollected` type**. Must be traced in `trace()`. The referenced object stays alive as long as the owning object is alive.
+
+    ```rust
+    struct Node {
+      next: v8::cppgc::Member<Node>,
+    }
+
+    // Construction
+    let m = v8::cppgc::Member::new(&ptr);   // from an UnsafePtr
+    let m = v8::cppgc::Member::empty();     // null / unset
+    ```
+  </Accordion>
+
+  <Accordion title="WeakMember<T>">
+    A weak reference to a garbage-collected object. Does **not** keep the target alive. Must still be traced so the GC can null it out when the referent is collected.
+
+    ```rust
+    struct Cache {
+      weak_entry: v8::cppgc::WeakMember<Entry>,
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="Persistent<T>">
+    A GC root that lives outside the managed heap. Keeps the referenced object alive until the `Persistent` itself is dropped. Use when you need to hold onto a managed object from non-GC-managed Rust code.
+  </Accordion>
+
+  <Accordion title="WeakPersistent<T>">
+    Like `Persistent<T>` but does not prevent collection. The pointer is nulled out by the GC when the target is collected.
+  </Accordion>
+</AccordionGroup>

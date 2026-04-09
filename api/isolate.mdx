@@ -1,0 +1,533 @@
+---
+title: "Isolate"
+description: "An isolated V8 JavaScript VM instance with its own heap."
+---
+
+An `Isolate` is a single, completely independent instance of the V8 engine
+with its own heap. Objects from one isolate must not be used in other isolates.
+Multiple isolates can run concurrently in separate threads, but only one thread
+may enter an isolate at a time.
+
+In rusty\_v8, an `OwnedIsolate` is entered automatically on creation and exited
+when dropped. Multiple owned isolates **must be dropped in the reverse order of
+creation**.
+
+---
+
+## Creating an isolate
+
+```rust
+pub fn new(params: CreateParams) -> OwnedIsolate
+```
+
+Creates a new isolate with the given configuration. V8 must already be
+initialized (`v8::V8::initialize()`) before calling this.
+
+```rust
+let isolate = &mut v8::Isolate::new(Default::default());
+```
+
+For snapshot-based startup, use `Isolate::snapshot_creator` or
+`Isolate::snapshot_creator_from_existing_snapshot` instead.
+
+---
+
+## `OwnedIsolate` vs `Isolate`
+
+| Type | Description |
+|---|---|
+| `OwnedIsolate` | RAII wrapper — entered on creation, disposed and exited on drop |
+| `Isolate` | Raw reference — `OwnedIsolate` derefs to this via `Deref`/`DerefMut` |
+
+All methods below are defined on `Isolate` and therefore also available on
+`OwnedIsolate` through `Deref`.
+
+---
+
+## `CreateParams`
+
+`CreateParams` is a builder for isolate configuration. Construct one with
+`Default::default()` or `Isolate::create_params()` and chain the methods you
+need.
+
+```rust
+let params = v8::CreateParams::default()
+    .heap_limits(0, 256 * 1024 * 1024)  // 256 MiB max
+    .array_buffer_allocator(v8::array_buffer::new_default_allocator());
+
+let isolate = &mut v8::Isolate::new(params);
+```
+
+<ParamField body="snapshot_blob" type="StartupData">
+  Load a previously serialized startup snapshot, allowing the isolate to begin
+  with a pre-populated heap. Pass the raw bytes returned by
+  `OwnedIsolate::create_blob`.
+
+  ```rust
+  params.snapshot_blob(startup_data)
+  ```
+</ParamField>
+
+<ParamField body="array_buffer_allocator" type="impl Into<SharedPtr<ArrayBufferAllocator>>">
+  Custom allocator for `ArrayBuffer` backing stores. Defaults to
+  `v8::array_buffer::new_default_allocator()` if not set.
+
+  ```rust
+  params.array_buffer_allocator(v8::array_buffer::new_default_allocator())
+  ```
+</ParamField>
+
+<ParamField body="external_references" type="Cow<'static, [ExternalReference]>">
+  A null-terminated array of raw addresses (function pointers, etc.) that V8
+  can match during serialization/deserialization. Required when a snapshot
+  references native functions. The slice and its contents must remain valid for
+  the entire lifetime of the isolate.
+
+  ```rust
+  params.external_references(std::borrow::Cow::Borrowed(&MY_REFS))
+  ```
+</ParamField>
+
+<ParamField body="heap_limits" type="(initial: usize, max: usize)">
+  Sets the initial and maximum heap size in bytes (both young and old
+  generation combined). When the heap approaches `max`, V8 invokes GC and the
+  `NearHeapLimitCallback` before calling `V8::FatalProcessOutOfMemory`.
+
+  ```rust
+  params.heap_limits(0, 512 * 1024 * 1024)
+  ```
+</ParamField>
+
+<ParamField body="heap_limits_from_system_memory" type="(physical_memory: u64, virtual_memory_limit: u64)">
+  Configures heap constraints automatically from the device's physical memory
+  and virtual memory limit. Pass `0` for `virtual_memory_limit` if there is no
+  cap.
+</ParamField>
+
+<ParamField body="allow_atomics_wait" type="bool">
+  Whether `Atomics.wait` (a blocking call) is permitted in this isolate.
+  Defaults to `true`. Can also be changed at runtime via
+  `Isolate::set_allow_atomics_wait`.
+</ParamField>
+
+<ParamField body="cpp_heap" type="UniqueRef<cppgc::Heap>">
+  Attaches a C++ garbage-collected heap (`cppgc::Heap`) to the isolate. V8
+  takes ownership.
+</ParamField>
+
+<ParamField body="counter_lookup_callback" type="CounterLookupCallback">
+  Provides a mechanism for recording V8 statistics counters. The callback
+  returns a pointer to a persistent `i32` counter by name.
+
+  ```rust
+  pub type CounterLookupCallback =
+      unsafe extern "C" fn(name: *const char) -> *mut i32;
+  ```
+</ParamField>
+
+---
+
+## Heap statistics
+
+### `get_heap_statistics`
+
+```rust
+pub fn get_heap_statistics(&mut self) -> HeapStatistics
+```
+
+Returns a snapshot of overall heap memory usage.
+
+**`HeapStatistics` accessors:**
+
+| Method | Returns |
+|---|---|
+| `total_heap_size()` | Total heap capacity in bytes |
+| `total_heap_size_executable()` | Bytes reserved for executable code |
+| `total_physical_size()` | Committed physical pages in bytes |
+| `total_available_size()` | Available heap bytes before GC is forced |
+| `used_heap_size()` | Live bytes on the heap |
+| `heap_size_limit()` | Current heap size limit |
+| `malloced_memory()` | Bytes from `malloc` |
+| `peak_malloced_memory()` | Peak `malloc` bytes |
+| `external_memory()` | Externally registered memory |
+| `total_global_handles_size()` | Total global handle memory |
+| `used_global_handles_size()` | Used global handle memory |
+| `number_of_native_contexts()` | Number of active top-level contexts |
+| `number_of_detached_contexts()` | Number of detached but not GC'd contexts |
+| `total_allocated_bytes()` | Total bytes allocated since isolate creation |
+| `does_zap_garbage()` | Whether V8 overwrites freed memory with a bit pattern |
+
+---
+
+### `get_heap_space_statistics`
+
+```rust
+pub fn get_heap_space_statistics(&mut self, index: usize) -> Option<HeapSpaceStatistics>
+```
+
+Returns statistics for a single heap space by index (0 to
+`number_of_heap_spaces() - 1`). Returns `None` if `index` is out of range.
+
+**`HeapSpaceStatistics` accessors:**
+
+```rust
+space_name()            -> &'static CStr
+space_size()            -> usize
+space_used_size()       -> usize
+space_available_size()  -> usize
+physical_space_size()   -> usize
+```
+
+---
+
+### `get_heap_code_and_metadata_statistics`
+
+```rust
+pub fn get_heap_code_and_metadata_statistics(&mut self) -> Option<HeapCodeStatistics>
+```
+
+**`HeapCodeStatistics` accessors:**
+
+```rust
+code_and_metadata_size()       -> usize
+bytecode_and_metadata_size()   -> usize
+external_script_source_size()  -> usize
+cpu_profiler_metadata_size()   -> usize
+```
+
+---
+
+## Callbacks and listeners
+
+### `set_capture_stack_trace_for_uncaught_exceptions`
+
+```rust
+pub fn set_capture_stack_trace_for_uncaught_exceptions(
+    &mut self,
+    capture: bool,
+    frame_limit: i32,
+)
+```
+
+Tells V8 to attach a stack trace to the `Message` passed to message listeners
+when an uncaught exception occurs. Disabled by default. `frame_limit` controls
+how many frames to capture.
+
+---
+
+### `add_message_listener`
+
+```rust
+pub fn add_message_listener(&mut self, callback: MessageCallback) -> bool
+```
+
+Adds a listener that is called when V8 reports a message (errors only by
+default). The same callback may be added multiple times; it will be invoked
+once per registration per message.
+
+```rust
+pub type MessageCallback =
+    unsafe extern "C" fn(Local<Message>, Local<Value>);
+```
+
+Use `add_message_listener_with_error_level` to filter by severity:
+
+```rust
+pub fn add_message_listener_with_error_level(
+    &mut self,
+    callback: MessageCallback,
+    message_levels: MessageErrorLevel,
+) -> bool
+```
+
+`MessageErrorLevel` is a bitflags type with variants: `LOG`, `DEBUG`, `INFO`,
+`ERROR`, `WARNING`, `ALL`.
+
+---
+
+### `set_promise_reject_callback`
+
+```rust
+pub fn set_promise_reject_callback(
+    &mut self,
+    callback: PromiseRejectCallback,
+)
+```
+
+Called when a promise is rejected without a handler, or when a previously
+unhandled rejection gains a handler.
+
+```rust
+pub type PromiseRejectCallback = unsafe extern "C" fn(PromiseRejectMessage);
+```
+
+---
+
+### `add_near_heap_limit_callback`
+
+```rust
+pub fn add_near_heap_limit_callback(
+    &mut self,
+    callback: NearHeapLimitCallback,
+    data: *mut c_void,
+)
+```
+
+Registers a callback invoked when the heap approaches its size limit. The
+callback may return a new (larger) limit to temporarily extend the heap.
+Only the most-recently-added callback is active.
+
+```rust
+pub type NearHeapLimitCallback = unsafe extern "C" fn(
+    data: *mut c_void,
+    current_heap_limit: usize,
+    initial_heap_limit: usize,
+) -> usize;
+```
+
+Remove it with:
+
+```rust
+pub fn remove_near_heap_limit_callback(
+    &mut self,
+    callback: NearHeapLimitCallback,
+    heap_limit: usize,  // heap limit to restore (0 = ignore)
+)
+```
+
+---
+
+### `set_oom_error_handler`
+
+```rust
+pub fn set_oom_error_handler(&mut self, callback: OomErrorCallback)
+```
+
+Called when V8 runs out of memory at the API level.
+
+```rust
+pub type OomErrorCallback =
+    unsafe extern "C" fn(location: *const char, details: &OomDetails);
+
+pub struct OomDetails {
+    pub is_heap_oom: bool,
+    pub detail: *const char,
+}
+```
+
+---
+
+### `set_use_counter_callback`
+
+```rust
+pub fn set_use_counter_callback(&mut self, callback: UseCounterCallback)
+```
+
+Called each time V8 records usage of an internal feature.
+
+```rust
+pub type UseCounterCallback =
+    unsafe extern "C" fn(&mut Isolate, UseCounterFeature);
+```
+
+---
+
+## GC callbacks
+
+```rust
+pub fn add_gc_prologue_callback(
+    &mut self,
+    callback: GcCallbackWithData,
+    data: *mut c_void,
+    gc_type_filter: GCType,
+)
+
+pub fn add_gc_epilogue_callback(
+    &mut self,
+    callback: GcCallbackWithData,
+    data: *mut c_void,
+    gc_type_filter: GCType,
+)
+```
+
+Register callbacks invoked before/after each garbage collection. Allocations
+are permitted inside these callbacks but they are not re-entrant.
+
+```rust
+pub type GcCallbackWithData = unsafe extern "C" fn(
+    isolate: UnsafeRawIsolatePtr,
+    r#type: GCType,
+    flags: GCCallbackFlags,
+    data: *mut c_void,
+);
+```
+
+Symmetrical remove functions exist for both prologue and epilogue callbacks.
+
+---
+
+## Microtasks
+
+### `MicrotasksPolicy`
+
+```rust
+#[repr(C)]
+pub enum MicrotasksPolicy {
+    Explicit = 0,  // Run only when PerformMicrotaskCheckpoint is called.
+    Auto = 2,      // Run automatically when the script call depth reaches zero.
+}
+```
+
+```rust
+pub fn get_microtasks_policy(&self) -> MicrotasksPolicy
+pub fn set_microtasks_policy(&mut self, policy: MicrotasksPolicy)
+pub fn perform_microtask_checkpoint(&mut self)
+pub fn enqueue_microtask(&mut self, microtask: Local<Function>)
+```
+
+---
+
+## Execution control
+
+### `request_garbage_collection_for_testing`
+
+```rust
+pub fn request_garbage_collection_for_testing(
+    &mut self,
+    r#type: GarbageCollectionType,
+)
+```
+
+<Warning>
+  Only valid when `--expose-gc` is passed to V8. Has a strong negative impact
+  on GC performance. Do not use in production; prefer
+  `low_memory_notification()` or idle notifications instead.
+</Warning>
+
+```rust
+#[repr(C)]
+pub enum GarbageCollectionType {
+    Full,   // Major GC (old + young generation)
+    Minor,  // Scavenge (young generation only)
+}
+```
+
+---
+
+### Memory pressure
+
+```rust
+pub fn memory_pressure_notification(&mut self, level: MemoryPressureLevel)
+pub fn low_memory_notification(&mut self)
+```
+
+```rust
+#[repr(C)]
+pub enum MemoryPressureLevel {
+    None     = 0,  // No pressure.
+    Moderate = 1,  // Speed up incremental GC; higher pause latency.
+    Critical = 2,  // Free as much memory as possible; large GC pauses.
+}
+```
+
+---
+
+### External memory accounting
+
+```rust
+pub fn adjust_amount_of_external_allocated_memory(
+    &mut self,
+    change_in_bytes: i64,
+) -> i64
+```
+
+Informs V8 about externally allocated memory kept alive by JavaScript objects,
+helping it decide when to trigger global GCs. Returns the updated total.
+
+---
+
+## `IsolateHandle` — cross-thread control
+
+```rust
+pub fn thread_safe_handle(&self) -> IsolateHandle
+```
+
+Returns a `Clone + Send + Sync` handle that allows other threads to interact
+with the isolate without holding the V8 lock.
+
+```rust
+#[derive(Clone, Debug)]
+pub struct IsolateHandle(Arc<IsolateAnnex>);
+```
+
+### `IsolateHandle` methods
+
+```rust
+/// Signal the isolate to terminate JavaScript execution.
+/// Returns false if the isolate has already been destroyed.
+pub fn terminate_execution(&self) -> bool
+
+/// Resume execution after a prior TerminateExecution call.
+/// Returns false if the isolate has already been destroyed.
+pub fn cancel_terminate_execution(&self) -> bool
+
+/// Returns true if execution is currently terminating.
+/// Returns false if the isolate has already been destroyed.
+pub fn is_execution_terminating(&self) -> bool
+
+/// Post an interrupt callback to run inside the isolate.
+/// Safe to call from any thread. Returns false if isolate is destroyed.
+pub fn request_interrupt(
+    &self,
+    callback: InterruptCallback,
+    data: *mut c_void,
+) -> bool
+```
+
+`IsolateHandle` is safe to use even after the isolate is dropped — all methods
+simply return `false` in that case.
+
+```rust
+// Example: terminate from a watchdog thread
+let handle = isolate.thread_safe_handle();
+std::thread::spawn(move || {
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    handle.terminate_execution();
+});
+```
+
+---
+
+## Embedder data slots
+
+rusty\_v8 provides two complementary APIs for storing per-isolate state.
+
+### Raw numeric slots
+
+```rust
+pub fn get_data(&self, slot: u32) -> *mut c_void
+pub fn set_data(&mut self, slot: u32, data: *mut c_void)
+pub fn get_number_of_data_slots(&self) -> u32
+```
+
+### Type-keyed slots
+
+```rust
+/// Store one value of type T (replaces any existing T).
+pub fn set_slot<T: 'static>(&mut self, value: T) -> bool
+
+/// Retrieve a shared reference to the stored T.
+pub fn get_slot<T: 'static>(&self) -> Option<&T>
+
+/// Retrieve a mutable reference to the stored T.
+pub fn get_slot_mut<T: 'static>(&mut self) -> Option<&mut T>
+
+/// Remove and return the stored T.
+pub fn remove_slot<T: 'static>(&mut self) -> Option<T>
+```
+
+<Tip>
+  Type-keyed slots are the idiomatic way to attach embedder state. Each Rust
+  type acts as its own key, so there is no risk of slot-number conflicts
+  between independent crates.
+</Tip>

@@ -1,0 +1,270 @@
+---
+title: "Script"
+description: "Compile and run JavaScript source code."
+---
+
+rusty_v8 provides two compilation paths:
+
+- **`Script::compile`** — a quick shorthand that compiles and context-binds in one step.
+- **`script_compiler::*`** — lower-level functions with full control over caching, modules, and options.
+
+---
+
+## `Script`
+
+A compiled, context-bound script ready to run.
+
+### Compile
+
+```rust
+impl Script {
+    /// Compile source in the current context. Returns None if compilation fails.
+    pub fn compile<'s>(
+        scope: &PinScope<'s, '_>,
+        source: Local<String>,
+        origin: Option<&ScriptOrigin>,
+    ) -> Option<Local<'s, Script>>;
+}
+```
+
+### Run
+
+```rust
+impl Script {
+    /// Execute the script in its bound context. Returns the last evaluated value.
+    pub fn run<'s>(&self, scope: &PinScope<'s, '_>) -> Option<Local<'s, Value>>;
+}
+```
+
+### Get unbound script
+
+```rust
+impl Script {
+    /// Convert back to an UnboundScript for re-binding to another context.
+    pub fn get_unbound_script<'s>(
+        &self,
+        scope: &PinScope<'s, '_>,
+    ) -> Local<'s, UnboundScript>;
+}
+```
+
+```rust
+let source = v8::String::new(&scope, "1 + 2").unwrap();
+let script = Script::compile(&scope, source, None).unwrap();
+let result = script.run(&scope).unwrap();
+// result is the Number 3
+```
+
+---
+
+## `ScriptOrigin`
+
+Provides source location metadata attached to a compiled script. All fields are optional except `resource_name`.
+
+```rust
+impl<'s> ScriptOrigin<'s> {
+    pub fn new<'i>(
+        scope: &PinScope<'s, 'i>,
+        resource_name: Local<'s, Value>,      // filename / URL
+        resource_line_offset: i32,             // line number offset
+        resource_column_offset: i32,           // column number offset
+        resource_is_shared_cross_origin: bool,
+        script_id: i32,                        // -1 for auto-assign
+        source_map_url: Option<Local<'s, Value>>,
+        resource_is_opaque: bool,
+        is_wasm: bool,
+        is_module: bool,
+        host_defined_options: Option<Local<'s, Data>>,
+    ) -> Self;
+
+    pub fn resource_name(&self) -> Option<Local<'s, Value>>;
+    pub fn source_map_url(&self) -> Option<Local<'s, Value>>;
+    pub fn script_id(&self) -> i32;
+}
+```
+
+```rust
+let filename = v8::String::new(&scope, "my_script.js").unwrap();
+let origin = ScriptOrigin::new(
+    &scope,
+    filename.into(),
+    0,    // line_offset
+    0,    // column_offset
+    false,
+    -1,   // script_id (auto)
+    None, // source_map_url
+    false,
+    false,
+    false,
+    None,
+);
+let script = Script::compile(&scope, source, Some(&origin)).unwrap();
+```
+
+---
+
+## `script_compiler` module
+
+The `script_compiler` module provides fine-grained control over compilation, including code caching and module compilation.
+
+### `Source`
+
+Wraps the source string and optional origin/cached-data together:
+
+```rust
+impl Source {
+    pub fn new(
+        source_string: Local<String>,
+        origin: Option<&ScriptOrigin>,
+    ) -> Self;
+
+    pub fn new_with_cached_data(
+        source_string: Local<String>,
+        origin: Option<&ScriptOrigin>,
+        cached_data: UniqueRef<CachedData>,
+    ) -> Self;
+
+    /// Returns the cached data if compilation produced or consumed it.
+    pub fn get_cached_data(&self) -> Option<&CachedData<'_>>;
+}
+```
+
+### `compile`
+
+```rust
+pub fn compile<'s>(
+    scope: &PinScope<'s, '_>,
+    source: &mut Source,
+    options: CompileOptions,
+    no_cache_reason: NoCacheReason,
+) -> Option<Local<'s, Script>>;
+```
+
+### `compile_module`
+
+```rust
+/// Compile an ES module. Returns a Module that must be instantiated before evaluation.
+pub fn compile_module<'s>(
+    scope: &PinScope<'s, '_>,
+    source: &mut Source,
+) -> Option<Local<'s, Module>>;
+
+/// Same as compile_module with full options control.
+pub fn compile_module2<'s>(
+    scope: &PinScope<'s, '_>,
+    source: &mut Source,
+    options: CompileOptions,
+    no_cache_reason: NoCacheReason,
+) -> Option<Local<'s, Module>>;
+```
+
+### `compile_function`
+
+Compile source as the body of a function with named parameters:
+
+```rust
+pub fn compile_function<'s>(
+    scope: &PinScope<'s, '_>,
+    source: &mut Source,
+    arguments: &[Local<String>],
+    context_extensions: &[Local<Object>],
+    options: CompileOptions,
+    no_cache_reason: NoCacheReason,
+) -> Option<Local<'s, Function>>;
+```
+
+### `compile_unbound_script`
+
+```rust
+/// Compile without binding to a context. Bind later with UnboundScript::bind_to_current_context().
+pub fn compile_unbound_script<'s>(
+    scope: &PinScope<'s, '_>,
+    source: &mut Source,
+    options: CompileOptions,
+    no_cache_reason: NoCacheReason,
+) -> Option<Local<'s, UnboundScript>>;
+```
+
+---
+
+## `CompileOptions`
+
+```rust
+pub struct CompileOptions: i32 {
+    const NoCompileOptions                         = 0;
+    const ConsumeCodeCache                         = 1 << 0;
+    const EagerCompile                             = 1 << 1;
+    const ProduceCompileHints                      = 1 << 2;
+    const ConsumeCompileHints                      = 1 << 3;
+    const FollowCompileHintsMagicComment           = 1 << 4;
+    const FollowCompileHintsPerFunctionMagicComment = 1 << 5;
+}
+```
+
+---
+
+## `CachedData` — code caching
+
+Code caching lets you skip re-parsing source on subsequent loads.
+
+```rust
+pub struct CachedData<'a> { /* opaque */ }
+
+impl<'a> CachedData<'a> {
+    /// Wrap existing cached data bytes (borrowed for lifetime 'a).
+    pub fn new(data: &'a [u8]) -> UniqueRef<Self>;
+
+    /// True if V8 rejected the cache (version mismatch, etc.).
+    pub fn rejected(&self) -> bool;
+}
+
+impl Deref for CachedData<'_> {
+    type Target = [u8];
+    // Access the raw cache bytes for serialization.
+}
+```
+
+```rust
+/// Returns a tag that changes whenever the cache format changes.
+/// Embedders should discard caches when this tag changes.
+pub fn cached_data_version_tag() -> u32;
+```
+
+### Produce a cache
+
+```rust
+let mut source = script_compiler::Source::new(source_str, Some(&origin));
+let script = script_compiler::compile(
+    &scope,
+    &mut source,
+    CompileOptions::NoCompileOptions,
+    NoCacheReason::NoReason,
+).unwrap();
+
+// Cache is generated lazily; retrieve from the function's code cache:
+let unbound = script.get_unbound_script(&scope);
+// (cache produced via Function::create_code_cache on the resulting function)
+```
+
+### Consume a cache
+
+```rust
+let cached = CachedData::new(&stored_bytes);
+let mut source = script_compiler::Source::new_with_cached_data(
+    source_str,
+    Some(&origin),
+    cached,
+);
+let script = script_compiler::compile(
+    &scope,
+    &mut source,
+    CompileOptions::ConsumeCodeCache,
+    NoCacheReason::NoReason,
+).unwrap();
+
+if let Some(data) = source.get_cached_data() {
+    if data.rejected() {
+        // Cache was invalid; recompile without it
+    }
+}
+```

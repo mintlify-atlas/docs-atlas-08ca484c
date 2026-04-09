@@ -1,0 +1,133 @@
+---
+title: "ES Modules"
+description: "Load and evaluate ES modules with import resolution in rusty_v8."
+---
+
+rusty_v8 supports ES modules (ESM) — JavaScript files that use `import` and `export` syntax. Loading modules is more involved than running scripts because you must provide a module resolution callback.
+
+## Overview
+
+The module loading process has three phases:
+
+<Steps>
+  <Step title="Compile the module source">
+    Use `script_compiler::compile_module` to parse and compile the module source into a `Local<Module>`.
+  </Step>
+  <Step title="Instantiate the module">
+    Call `module.instantiate_module(scope, resolve_callback)`. V8 calls your `resolve_callback` for each `import` statement so you can return the correct `Local<Module>` for each specifier.
+  </Step>
+  <Step title="Evaluate the module">
+    Call `module.evaluate(scope)` to run the module's top-level code and get the result (a `Promise` for async modules, or the completion value for sync modules).
+  </Step>
+</Steps>
+
+## Module resolution callback
+
+You must provide a callback that resolves import specifiers to `Module` handles. The callback is called once per `import` statement during instantiation:
+
+```rust
+fn resolve_callback<'a>(
+  context: v8::Local<'a, v8::Context>,
+  specifier: v8::Local<'a, v8::String>,
+  import_attributes: v8::Local<'a, v8::FixedArray>,
+  referrer: v8::Local<'a, v8::Module>,
+) -> Option<v8::Local<'a, v8::Module>> {
+  // Look up the module by specifier string and return it.
+  // Return None to signal an error.
+  todo!("load and compile the module for `specifier`")
+}
+```
+
+<Note>
+  The callback signature differs slightly on Windows (x64 ABI) vs other platforms. rusty_v8 handles the ABI differences automatically — implement the callback with the Rust signature above and it will be converted correctly.
+</Note>
+
+## Complete example
+
+```rust
+use std::collections::HashMap;
+
+fn compile_module<'s>(
+  scope: &mut v8::PinScope<'s>,
+  source: &str,
+  name: &str,
+) -> v8::Local<'s, v8::Module> {
+  let source = v8::String::new(scope, source).unwrap();
+  let name = v8::String::new(scope, name).unwrap();
+  let origin = v8::ScriptOrigin::new(
+    scope,
+    name.into(),
+    0, 0, false, 0, None, false, false,
+    true,  // is_module = true
+    None,
+  );
+  let source = v8::script_compiler::Source::new(source, Some(&origin));
+  v8::script_compiler::compile_module(scope, source).unwrap()
+}
+
+fn load_modules(scope: &mut v8::PinScope) {
+  let math_src = "export function add(a, b) { return a + b; }";
+  let main_src = "import { add } from 'math'; globalThis.result = add(1, 2);";
+
+  let math_module = compile_module(scope, math_src, "math");
+  let main_module = compile_module(scope, main_src, "main");
+
+  // Store modules in a map for the resolve callback to find
+  // (in real code, use thread-local storage or a global registry)
+
+  // Instantiate: V8 calls our resolve callback for each import
+  main_module
+    .instantiate_module(scope, |ctx, spec, _attrs, _referrer| {
+      // Return the math module when "math" is requested
+      Some(math_module)
+    })
+    .unwrap();
+
+  // Evaluate
+  let result = main_module.evaluate(scope).unwrap();
+  // result is a Promise for async modules
+}
+```
+
+## Checking module status
+
+```rust
+use v8::ModuleStatus;
+
+match module.get_status() {
+  ModuleStatus::Uninstantiated => println!("not yet instantiated"),
+  ModuleStatus::Instantiating  => println!("currently instantiating"),
+  ModuleStatus::Instantiated   => println!("ready to evaluate"),
+  ModuleStatus::Evaluating     => println!("currently evaluating"),
+  ModuleStatus::Evaluated      => println!("done"),
+  ModuleStatus::Errored        => {
+    let err = module.get_exception();
+    println!("error: {:?}", err);
+  }
+}
+```
+
+## Inspecting import requests
+
+You can inspect what a module imports before instantiating it:
+
+```rust
+let requests = module.get_module_requests();
+for i in 0..requests.length() {
+  let request = requests.get(scope, i).unwrap();
+  let request = v8::Local::<v8::ModuleRequest>::try_from(request).unwrap();
+  let specifier = request.get_specifier().to_rust_string_lossy(scope);
+  println!("imports: {specifier}");
+}
+```
+
+## Module namespace
+
+After evaluation, access a module's exports via its namespace object:
+
+```rust
+let ns = module.get_module_namespace();
+let ns = v8::Local::<v8::Object>::try_from(ns).unwrap();
+let key = v8::String::new(scope, "add").unwrap();
+let add_fn = ns.get(scope, key.into()).unwrap();
+```

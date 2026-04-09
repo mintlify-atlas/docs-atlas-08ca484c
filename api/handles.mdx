@@ -1,0 +1,264 @@
+---
+title: "Handles"
+description: "Local, Global, Weak, and other handle types for V8 values."
+---
+
+Handles are the primary way to reference V8 heap objects from Rust. The GC updates handles automatically when objects move, so you must never hold a raw pointer to a V8 object — always go through a handle.
+
+---
+
+## `Local<'s, T>`
+
+```rust
+#[repr(C)]
+pub struct Local<'s, T>(NonNull<T>, PhantomData<&'s ()>);
+```
+
+A light-weight, stack-allocated handle valid only within the `HandleScope` that created it. The lifetime `'s` is the lifetime of that scope. `Local` is `Copy`.
+
+<Note>
+`Local` handles in rusty_v8 are **never empty**. Use `Option<Local<T>>` in situations where an absent value is possible.
+</Note>
+
+### Creating a `Local` from another handle
+
+```rust
+impl<'s, T> Local<'s, T> {
+    /// Re-root an existing handle into the current scope.
+    pub fn new<'i>(
+        scope: &PinScope<'s, 'i, ()>,
+        handle: impl Handle<Data = T>,
+    ) -> Local<'s, T>;
+}
+```
+
+```rust
+// Re-root a Global into the current scope
+let local: Local<'_, Value> = Local::new(&scope, &global_handle);
+```
+
+### Type casting
+
+```rust
+impl<'s, T> Local<'s, T> {
+    /// Attempt a checked downcast. Returns Err if the type does not match.
+    pub fn try_cast<A>(self) -> Result<Local<'s, A>, _>
+    where Self: TryInto<Local<'s, A>>;
+
+    /// Downcast, panicking if the type does not match.
+    pub fn cast<A>(self) -> Local<'s, A>
+    where Self: TryInto<Local<'s, A>, Error: std::fmt::Debug>;
+}
+```
+
+```rust
+let val: Local<Value> = get_value();
+
+// Safe downcast
+if let Ok(func) = val.try_cast::<Function>() {
+    func.call(&scope, recv, &[]);
+}
+
+// Panicking downcast (use only when type is guaranteed)
+let s = val.cast::<v8::String>();
+```
+
+`Local<T>` implements `Deref<Target = T>`, so all methods of `T` are directly accessible.
+
+---
+
+## `Global<T>`
+
+```rust
+pub struct Global<T> {
+    data: NonNull<T>,
+    isolate_handle: IsolateHandle,
+}
+```
+
+An independent, heap-allocated handle that survives beyond any `HandleScope`. Explicitly deallocated by `Drop`. `Global` is **not** `Copy`; use `.clone()` to duplicate.
+
+```rust
+impl<T> Global<T> {
+    /// Create a Global from any handle (Local, another Global, etc.).
+    pub fn new(isolate: &Isolate, handle: impl Handle<Data = T>) -> Self;
+
+    /// Borrow the inner value with a lifetime tied to this Global reference.
+    pub fn open<'a>(&'a self, scope: &mut Isolate) -> &'a T;
+
+    /// Consume and return the raw pointer (must later call Global::from_raw).
+    pub fn into_raw(self) -> NonNull<T>;
+
+    /// Reconstruct a Global from a raw pointer produced by into_raw.
+    pub unsafe fn from_raw(isolate: &mut Isolate, data: NonNull<T>) -> Self;
+}
+```
+
+```rust
+// Store across scopes
+let global = Global::new(isolate, local_val);
+
+// Retrieve later
+{
+    let scope = std::pin::pin!(HandleScope::new(isolate));
+    let mut scope = scope.init();
+    let local = Local::new(&scope, &global);
+    // use local ...
+}
+```
+
+---
+
+## `Weak<T>`
+
+```rust
+pub struct Weak<T> {
+    data: Option<Box<WeakData<T>>>,
+    isolate_handle: IsolateHandle,
+}
+```
+
+A non-owning reference that does not prevent GC. Optionally installs a finalization callback.
+
+```rust
+impl<T> Weak<T> {
+    /// Create a weak reference with no finalizer.
+    pub fn new(isolate: &mut Isolate, handle: impl Handle<Data = T>) -> Self;
+
+    /// Create a weak reference with a best-effort finalizer.
+    /// The callback receives a mutable Isolate reference.
+    pub fn with_finalizer(
+        isolate: &mut Isolate,
+        handle: impl Handle<Data = T>,
+        finalizer: Box<dyn FnOnce(&mut Isolate)>,
+    ) -> Self;
+
+    /// Create a weak reference with a guaranteed finalizer.
+    /// Guaranteed to run before the isolate is destroyed.
+    /// The callback does NOT receive an Isolate reference.
+    pub fn with_guaranteed_finalizer(
+        isolate: &mut Isolate,
+        handle: impl Handle<Data = T>,
+        finalizer: Box<dyn FnOnce()>,
+    ) -> Self;
+
+    /// Returns true if the referenced object has been GC'd.
+    pub fn is_empty(&self) -> bool;
+
+    /// Upgrade to a Global if the object is still alive.
+    pub fn to_global(&self, isolate: &mut Isolate) -> Option<Global<T>>;
+
+    /// Upgrade to a Local if the object is still alive.
+    pub fn to_local<'s>(&self, scope: &PinScope<'s, '_, ()>) -> Option<Local<'s, T>>;
+
+    /// Create an empty Weak (as if the value was already GC'd).
+    pub fn empty(isolate: &mut Isolate) -> Self;
+}
+```
+
+<Warning>
+Finalization callbacks set with `with_finalizer` are **not guaranteed** to run. Use `with_guaranteed_finalizer` for critical resource cleanup.
+</Warning>
+
+```rust
+let weak = Weak::with_guaranteed_finalizer(
+    isolate,
+    local_obj,
+    Box::new(|| println!("object collected")),
+);
+
+// Later...
+if let Some(local) = weak.to_local(&scope) {
+    // still alive
+}
+```
+
+---
+
+## `TracedReference<T>`
+
+```rust
+#[repr(C)]
+pub struct TracedReference<T> { /* ... */ }
+```
+
+A traced handle that participates in the GC's tracing mechanism but has **no destructor** that resets it — the embedder must ensure the referent is still alive before accessing it.
+
+```rust
+impl<T> TracedReference<T> {
+    /// Create an empty TracedReference.
+    pub fn empty() -> Self;
+
+    /// Create a TracedReference from a Local.
+    pub fn new<'s>(scope: &PinScope<'s, '_, ()>, data: Local<'s, T>) -> Self;
+
+    /// Retrieve the stored value.
+    pub fn get<'s>(&self, scope: &PinScope<'s, '_, ()>) -> Option<Local<'s, T>>;
+
+    /// Reset the reference. Pass None to clear it.
+    pub fn reset<'s>(
+        &mut self,
+        scope: &PinScope<'s, '_, ()>,
+        data: Option<Local<'s, T>>,
+    );
+}
+```
+
+---
+
+## `Eternal<T>`
+
+```rust
+#[repr(C)]
+pub struct Eternal<T> { /* ... */ }
+```
+
+A set-once handle that lives for the entire lifetime of the isolate. Useful for values that are created once and never change.
+
+```rust
+impl<T> Eternal<T> {
+    pub fn empty() -> Self;
+
+    pub fn set<'s>(&self, scope: &PinScope<'s, '_, ()>, data: Local<'s, T>);
+
+    pub fn get<'s>(&self, scope: &PinScope<'s, '_, ()>) -> Option<Local<'s, T>>;
+
+    pub fn is_empty(&self) -> bool;
+
+    /// Clear the handle (makes it empty again).
+    pub fn clear(&self);
+}
+```
+
+---
+
+## `SealedLocal<T>`
+
+```rust
+#[repr(transparent)]
+pub struct SealedLocal<T>(pub(crate) NonNull<T>);
+```
+
+A `Local<T>` passed from V8 inside a callback without an associated lifetime. Unseal it inside the callback's scope to get a properly-lifetime-bound `Local`:
+
+```rust
+// Inside a FunctionCallback:
+let key: SealedLocal<Name> = /* from V8 */;
+let key: Local<'s, Name> = unsafe { scope.unseal(key) };
+```
+
+---
+
+## The `Handle` trait
+
+Both `Local` and `Global` implement the `Handle` trait, which provides common access patterns:
+
+```rust
+pub trait Handle: Sized {
+    type Data;
+
+    /// Returns a reference to the underlying V8 object.
+    /// Panics if the handle is hosted by a different or disposed Isolate.
+    fn open<'a>(&'a self, isolate: &mut Isolate) -> &'a Self::Data;
+}
+```

@@ -1,0 +1,128 @@
+---
+title: "Running JavaScript"
+description: "Compile and execute JavaScript strings using rusty_v8."
+---
+
+The core workflow in rusty_v8 is: create a string of JavaScript source code, compile it into a `Script`, run it, and convert the result back to a Rust value.
+
+## Complete example
+
+```rust hello_world.rs
+fn main() {
+  let platform = v8::new_default_platform(0, false).make_shared();
+  v8::V8::initialize_platform(platform);
+  v8::V8::initialize();
+
+  {
+    let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+    v8::scope!(let handle_scope, isolate);
+
+    let context = v8::Context::new(handle_scope, Default::default());
+    let scope = &v8::ContextScope::new(handle_scope, context);
+
+    // Create the JS source string
+    let code = v8::String::new(scope, "'Hello' + ' World!'").unwrap();
+
+    // Compile and run
+    let script = v8::Script::compile(scope, code, None).unwrap();
+    let result = script.run(scope).unwrap();
+
+    // Convert result to Rust string
+    let result = result.to_string(scope).unwrap();
+    println!("{}", result.to_rust_string_lossy(scope));
+  }
+
+  unsafe { v8::V8::dispose(); }
+  v8::V8::dispose_platform();
+}
+```
+
+Output:
+```
+Hello World!
+```
+
+## Step-by-step
+
+<Steps>
+  <Step title="Create the source string">
+    Use `v8::String::new(scope, source_str)` to create a V8 string from a Rust `&str`. This returns `Option<Local<String>>` — it returns `None` if the string is too large.
+
+    ```rust
+    let code = v8::String::new(scope, "1 + 2").unwrap();
+    ```
+  </Step>
+  <Step title="Compile the script">
+    `Script::compile` takes the scope, the source string, and an optional `ScriptOrigin` for naming the script in stack traces. It returns `Option<Local<Script>>`.
+
+    ```rust
+    let script = v8::Script::compile(scope, code, None).unwrap();
+    ```
+
+    To give the script a name (useful for error messages):
+
+    ```rust
+    let name = v8::String::new(scope, "my_script.js").unwrap();
+    let origin = v8::ScriptOrigin::new(
+      scope,
+      name.into(),
+      0, 0, false, 0, None, false, false, false, None,
+    );
+    let script = v8::Script::compile(scope, code, Some(&origin)).unwrap();
+    ```
+  </Step>
+  <Step title="Run the script">
+    `script.run(scope)` executes the script and returns `Option<Local<Value>>`. It returns `None` if an exception was thrown (use `TryCatch` to capture it).
+
+    ```rust
+    let result = script.run(scope).unwrap();
+    ```
+  </Step>
+  <Step title="Convert the result to a Rust value">
+    The result is a `Local<Value>`. Use the appropriate conversion method:
+
+    ```rust
+    // To a Rust String
+    let s = result.to_string(scope).unwrap().to_rust_string_lossy(scope);
+
+    // To a f64
+    let n = result.to_number(scope).unwrap().value();
+
+    // To an i64 integer
+    let i = result.integer_value(scope).unwrap();
+
+    // To a u32
+    let u = result.to_uint32(scope).unwrap().value();
+
+    // To a bool
+    let b = result.boolean_value(scope);
+    ```
+  </Step>
+</Steps>
+
+## Handling errors
+
+`Script::compile` and `script.run` both return `None` when a JavaScript exception occurs. Use `TryCatch` to capture the exception:
+
+```rust
+let try_catch = &mut v8::TryCatch::new(scope);
+
+let script = v8::Script::compile(try_catch, code, None);
+if script.is_none() {
+  let exception = try_catch.exception().unwrap();
+  let msg = exception.to_string(try_catch).unwrap().to_rust_string_lossy(try_catch);
+  eprintln!("Compile error: {msg}");
+  return;
+}
+
+let result = script.unwrap().run(try_catch);
+if result.is_none() && try_catch.has_caught() {
+  let exception = try_catch.exception().unwrap();
+  let msg = exception.to_string(try_catch).unwrap().to_rust_string_lossy(try_catch);
+  eprintln!("Runtime error: {msg}");
+}
+```
+
+<Tip>
+  See [Error Handling](/guides/error-handling) for full details on `TryCatch` and exception messages.
+</Tip>

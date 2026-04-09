@@ -1,0 +1,270 @@
+---
+title: "V8"
+description: "The V8 global class for engine initialization and configuration."
+---
+
+The `v8` module exposes a set of free functions for managing the lifecycle of the V8 engine process-wide. These must be called in the correct order before any `Isolate` is created.
+
+<Note>
+  `initialize_platform` must be called before `initialize`, and `dispose` must
+  be called before `dispose_platform`. Creating an `Isolate` before calling
+  both will panic at runtime.
+</Note>
+
+## Initialization and teardown
+
+<Steps>
+  <Step title="Create a platform">
+    Create a platform instance and hand it to V8 via `initialize_platform`.
+
+    ```rust
+    let platform = v8::new_default_platform(0, false).make_shared();
+    v8::V8::initialize_platform(platform);
+    ```
+  </Step>
+  <Step title="Initialize V8">
+    Call `initialize` exactly once per process. After this, `Isolate`s can be
+    created.
+
+    ```rust
+    v8::V8::initialize();
+    ```
+  </Step>
+  <Step title="Run your application">
+    Create isolates, run JavaScript, and clean up isolates before shutdown.
+  </Step>
+  <Step title="Dispose V8 and platform">
+    Release V8 resources and then clear the platform reference. Dispose is
+    permanent — V8 cannot be reinitialized in the same process.
+
+    ```rust
+    // SAFETY: All isolates must have been dropped first.
+    unsafe { v8::V8::dispose() };
+    v8::V8::dispose_platform();
+    ```
+  </Step>
+</Steps>
+
+### Full example
+
+```rust
+use v8;
+
+fn main() {
+    // 1. Platform
+    let platform = v8::new_default_platform(0, false).make_shared();
+    v8::V8::initialize_platform(platform);
+
+    // 2. Engine
+    v8::V8::initialize();
+
+    {
+        let isolate = &mut v8::Isolate::new(Default::default());
+        let scope = &mut v8::HandleScope::new(isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+
+        let code = v8::String::new(scope, "'Hello, World!'").unwrap();
+        let script = v8::Script::compile(scope, code, None).unwrap();
+        let result = script.run(scope).unwrap();
+        println!("{}", result.to_rust_string_lossy(scope));
+    }
+    // All isolates dropped here.
+
+    // 3. Teardown
+    // SAFETY: isolate is out of scope above.
+    unsafe { v8::V8::dispose() };
+    v8::V8::dispose_platform();
+}
+```
+
+---
+
+## Functions
+
+### `initialize_platform`
+
+```rust
+pub fn initialize_platform(platform: SharedRef<Platform>)
+```
+
+Registers the `v8::Platform` to use. Must be the first V8 function called in a
+process. Panics if called more than once or after `initialize`.
+
+---
+
+### `initialize`
+
+```rust
+pub fn initialize()
+```
+
+Initializes the V8 engine. Must be called after `initialize_platform` and
+before the first `Isolate` is created. Panics if `initialize_platform` has not
+been called first.
+
+---
+
+### `dispose`
+
+```rust
+pub unsafe fn dispose() -> bool
+```
+
+Releases all resources used by V8 and stops utility threads. This is
+**permanent** — the engine cannot be reinitialized after calling this.
+
+<Warning>
+  All `Isolate` instances must be dropped before calling `dispose`. Calling
+  `dispose` while any isolate is still live will crash the process.
+</Warning>
+
+Always returns `true`.
+
+---
+
+### `dispose_platform`
+
+```rust
+pub fn dispose_platform()
+```
+
+Clears the platform reference held by rusty\_v8. Must be called after
+`dispose`. Panics if called before `dispose`.
+
+---
+
+### `get_version`
+
+```rust
+pub fn get_version() -> &'static str
+```
+
+Returns the V8 version string, e.g. `"13.6.233.10"`. The returned slice is
+`'static` because V8 embeds the version as a compile-time constant.
+
+```rust
+println!("V8 {}", v8::V8::get_version());
+```
+
+---
+
+### `get_current_platform`
+
+```rust
+pub fn get_current_platform() -> SharedRef<Platform>
+```
+
+Returns a clone of the `SharedRef<Platform>` that was passed to
+`initialize_platform`. Panics if V8 is not in the `Initialized` state.
+
+---
+
+### `set_flags_from_string`
+
+```rust
+pub fn set_flags_from_string(flags: &str)
+```
+
+Parses V8 command-line flags from a single string. Unknown flags are silently
+ignored.
+
+```rust
+v8::V8::set_flags_from_string("--expose-gc --harmony");
+```
+
+---
+
+### `set_flags_from_command_line`
+
+```rust
+pub fn set_flags_from_command_line(args: Vec<String>) -> Vec<String>
+```
+
+Passes command-line arguments to V8. The first element (the binary name) is
+ignored. Returns a `Vec<String>` containing all arguments that V8 did **not**
+understand, so callers can process remaining flags themselves.
+
+```rust
+let args: Vec<String> = std::env::args().collect();
+let remaining = v8::V8::set_flags_from_command_line(args);
+// `remaining` holds non-V8 flags.
+```
+
+There is also an extended variant that accepts an optional usage string:
+
+```rust
+pub fn set_flags_from_command_line_with_usage(
+    args: Vec<String>,
+    usage: Option<&str>,
+) -> Vec<String>
+```
+
+---
+
+### `set_entropy_source`
+
+```rust
+pub fn set_entropy_source(
+    callback: impl UnitType + Into<EntropySource> + FnOnce(&mut [u8]) -> bool,
+)
+```
+
+Provides a custom entropy source for V8's random number generators. The
+callback receives a mutable byte slice to fill and returns `true` on success.
+
+---
+
+### `set_fatal_error_handler`
+
+```rust
+pub fn set_fatal_error_handler(that: impl MapFnTo<V8FatalErrorCallback>)
+```
+
+Registers a callback invoked on `CHECK` failures or fatal V8 errors. This is
+distinct from `Isolate::set_oom_error_handler`, which handles API-level
+failures.
+
+The callback type is:
+
+```rust
+pub type V8FatalErrorCallback = unsafe extern "C" fn(
+    file: *const std::ffi::c_char,
+    line: std::ffi::c_int,
+    message: *const std::ffi::c_char,
+);
+```
+
+---
+
+## Version constants
+
+The crate re-exports the V8 version components as `&'static str` / integer
+constants derived from the V8 build system. Use `get_version()` for the full
+dot-separated string.
+
+| Symbol | Type | Example |
+|---|---|---|
+| `v8::VERSION_STRING` | `&'static str` | `"13.6.233.10"` |
+| `v8::MAJOR_VERSION` | `u32` | `13` |
+| `v8::MINOR_VERSION` | `u32` | `6` |
+| `v8::BUILD_NUMBER` | `u32` | `233` |
+| `v8::PATCH_LEVEL` | `u32` | `10` |
+
+---
+
+## Global state machine
+
+rusty\_v8 tracks the platform/engine lifecycle through an internal
+`GlobalState` enum guarded by a `Mutex`. The valid transitions are:
+
+```
+Uninitialized
+  → PlatformInitialized  (after initialize_platform)
+    → Initialized          (after initialize)
+      → Disposed           (after dispose)
+        → PlatformShutdown (after dispose_platform)
+```
+
+Any function called in the wrong state will **panic** immediately, making
+ordering bugs easy to diagnose.

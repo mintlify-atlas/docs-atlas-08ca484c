@@ -1,0 +1,212 @@
+---
+title: "Arrays"
+description: "JavaScript Array, TypedArray, and ArrayBuffer types."
+---
+
+rusty_v8 exposes JavaScript's array and binary-data types through a family of related structs. All allocation requires an active scope.
+
+---
+
+## `Array`
+
+`Array` is a regular JavaScript array with integer-indexed properties.
+
+```rust
+impl Array {
+    /// Create a sparse array with the given length.
+    pub fn new<'s>(scope: &PinScope<'s, '_>, length: i32) -> Local<'s, Array>;
+
+    /// Create a dense array pre-populated with the given elements.
+    pub fn new_with_elements<'s>(
+        scope: &PinScope<'s, '_>,
+        elements: &[Local<Value>],
+    ) -> Local<'s, Array>;
+
+    /// The array length (same as arr.length in JS).
+    pub fn length(&self) -> u32;
+}
+```
+
+Individual elements are accessed through the `Object` trait methods — `Array` extends `Object`:
+
+```rust
+// Read element at index 2
+let val = arr.get_index(&scope, 2);
+
+// Write element at index 0
+arr.set_index(&scope, 0, some_value);
+```
+
+```rust
+let arr = Array::new(&scope, 3);
+let n = v8::Number::new(&scope, 99.0);
+arr.set_index(&scope, 0, n.into());
+assert_eq!(arr.length(), 3);
+```
+
+---
+
+## `ArrayBuffer`
+
+An `ArrayBuffer` holds a contiguous block of raw bytes. The underlying memory is managed via a `BackingStore`.
+
+```rust
+impl ArrayBuffer {
+    /// Allocate a new ArrayBuffer of the given byte length.
+    /// V8 manages the allocation; it will be freed on GC.
+    pub fn new<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        byte_length: usize,
+    ) -> Local<'s, ArrayBuffer>;
+
+    /// Create an ArrayBuffer that shares a BackingStore.
+    pub fn with_backing_store<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        backing_store: &SharedRef<BackingStore>,
+    ) -> Local<'s, ArrayBuffer>;
+
+    /// Number of bytes in this buffer.
+    pub fn byte_length(&self) -> usize;
+
+    /// Returns true if this buffer can be detached.
+    pub fn is_detachable(&self) -> bool;
+
+    /// Returns true if this buffer has been detached.
+    pub fn was_detached(&self) -> bool;
+
+    /// Detach the buffer, releasing the backing store.
+    /// Requires the detach key (or None if no key was set).
+    pub fn detach(&self, key: Option<Local<Value>>) -> Option<bool>;
+
+    /// Get the shared backing store.
+    pub fn get_backing_store(&self) -> SharedRef<BackingStore>;
+}
+```
+
+### `BackingStore`
+
+Holds the raw memory for an `ArrayBuffer` or `SharedArrayBuffer`.
+
+```rust
+impl BackingStore {
+    /// Pointer to the start of the data, or None for zero-length.
+    pub fn data(&self) -> Option<NonNull<c_void>>;
+
+    /// Length in bytes.
+    pub fn byte_length(&self) -> usize;
+
+    /// True if shared (created for a SharedArrayBuffer).
+    pub fn is_shared(&self) -> bool;
+}
+```
+
+`BackingStore` also implements `Deref<Target = [Cell<u8>]>`, giving direct slice access.
+
+### New backing store from Rust
+
+```rust
+/// Allocate a new unshared backing store.
+pub fn new_backing_store(
+    scope: &PinScope<'_, '_, ()>,
+    byte_length: usize,
+) -> UniqueRef<BackingStore>;
+
+/// Create a backing store from existing data with a custom deleter.
+pub fn new_backing_store_from_bytes(
+    data: Box<[u8]>,
+) -> UniqueRef<BackingStore>;
+```
+
+---
+
+## `TypedArray` variants
+
+Each typed array constructor has the same signature:
+
+```rust
+impl $TypedArray {
+    pub fn new<'s>(
+        scope: &PinScope<'s, '_>,
+        buf: Local<ArrayBuffer>,
+        byte_offset: usize,
+        length: usize,
+    ) -> Option<Local<'s, $TypedArray>>;
+
+    /// Maximum number of elements for this type.
+    pub const MAX_LENGTH: usize;
+}
+```
+
+Available types:
+
+| Rust type | JavaScript equivalent | Element size |
+|-----------|----------------------|-------------|
+| `Uint8Array` | `Uint8Array` | 1 byte |
+| `Uint8ClampedArray` | `Uint8ClampedArray` | 1 byte |
+| `Int8Array` | `Int8Array` | 1 byte |
+| `Uint16Array` | `Uint16Array` | 2 bytes |
+| `Int16Array` | `Int16Array` | 2 bytes |
+| `Uint32Array` | `Uint32Array` | 4 bytes |
+| `Int32Array` | `Int32Array` | 4 bytes |
+| `Float16Array` | `Float16Array` | 2 bytes |
+| `Float32Array` | `Float32Array` | 4 bytes |
+| `Float64Array` | `Float64Array` | 8 bytes |
+| `BigUint64Array` | `BigUint64Array` | 8 bytes |
+| `BigInt64Array` | `BigInt64Array` | 8 bytes |
+
+### Common `TypedArray` methods
+
+```rust
+impl TypedArray {
+    /// Number of elements (ByteLength / element_size).
+    pub fn length(&self) -> usize;
+
+    /// Maximum supported byte length across all typed array types.
+    pub const MAX_BYTE_LENGTH: usize;
+}
+```
+
+```rust
+let buf = ArrayBuffer::new(&scope, 16);
+let view = Int32Array::new(&scope, buf, 0, 4).unwrap();
+assert_eq!(view.length(), 4);
+```
+
+---
+
+## `SharedArrayBuffer`
+
+`SharedArrayBuffer` shares memory between workers. Its API mirrors `ArrayBuffer`:
+
+```rust
+impl SharedArrayBuffer {
+    pub fn new<'s>(
+        scope: &PinScope<'s, '_, ()>,
+        byte_length: usize,
+    ) -> Local<'s, SharedArrayBuffer>;
+
+    pub fn byte_length(&self) -> usize;
+    pub fn get_backing_store(&self) -> SharedRef<BackingStore>;
+}
+```
+
+<Warning>
+Shared memory accessed from multiple threads requires external synchronization (e.g. `Atomics` in JS, or explicit locks in Rust).
+</Warning>
+
+---
+
+## `DataView`
+
+A view over an `ArrayBuffer` without type coercion.
+
+```rust
+impl DataView {
+    pub fn new<'s>(
+        scope: &PinScope<'s, '_>,
+        buffer: Local<ArrayBuffer>,
+        byte_offset: usize,
+        length: usize,
+    ) -> Option<Local<'s, DataView>>;
+}
+```

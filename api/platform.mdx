@@ -1,0 +1,294 @@
+---
+title: "Platform"
+description: "V8 platform abstraction for task scheduling and threading."
+---
+
+The `Platform` type is an opaque handle to a V8 platform implementation. A
+platform manages the background thread pool, task scheduling, and idle-time
+work for the engine. You must create one and pass it to
+`v8::V8::initialize_platform` before initializing V8.
+
+rusty\_v8 ships four constructors covering the most common use cases, plus a
+`PlatformImpl` trait for full custom integration.
+
+---
+
+## Constructors
+
+### `new_default_platform`
+
+```rust
+pub fn new_default_platform(
+    thread_pool_size: u32,
+    idle_task_support: bool,
+) -> UniqueRef<Platform>
+```
+
+Creates the standard multi-threaded V8 platform backed by a worker thread
+pool.
+
+- `thread_pool_size` — Number of background worker threads. Pass `0` to let
+  V8 pick a value based on the number of online processors (capped at 16
+  internally).
+- `idle_task_support` — When `true`, V8 will post idle tasks and expect the
+  embedder to call `Platform::run_idle_tasks` to drain them.
+
+<Note>
+  On Linux systems with Memory Protection Keys (pkeys), V8 requires that all
+  threads using the isolate are descendants of the thread that called
+  `v8::V8::initialize`. Use `new_unprotected_default_platform` if that
+  constraint cannot be upheld (e.g., in tests or sandbox environments).
+</Note>
+
+```rust
+let platform = v8::new_default_platform(0, false).make_shared();
+v8::V8::initialize_platform(platform);
+```
+
+---
+
+### `new_single_threaded_default_platform`
+
+```rust
+pub fn new_single_threaded_default_platform(
+    idle_task_support: bool,
+) -> UniqueRef<Platform>
+```
+
+Same as `new_default_platform` but **disables the worker thread pool
+entirely**. Must be paired with the V8 flag `--single-threaded`:
+
+```rust
+v8::V8::set_flags_from_string("--single-threaded");
+let platform = v8::new_single_threaded_default_platform(false).make_shared();
+v8::V8::initialize_platform(platform);
+```
+
+Use this when your runtime environment forbids background threads.
+
+---
+
+### `new_unprotected_default_platform`
+
+```rust
+pub fn new_unprotected_default_platform(
+    thread_pool_size: u32,
+    idle_task_support: bool,
+) -> UniqueRef<Platform>
+```
+
+Identical to `new_default_platform` but does **not** enforce thread-isolated
+allocations (Memory Protection Keys are disabled).
+
+<Warning>
+  Disabling thread isolation reduces security on modern x86-64/ARM64 Linux
+  systems. Only use this when the threading guarantees of
+  `new_default_platform` cannot be met — for example, in unit tests that spin
+  up isolates on arbitrary threads.
+</Warning>
+
+---
+
+### `new_custom_platform`
+
+```rust
+pub fn new_custom_platform(
+    thread_pool_size: u32,
+    idle_task_support: bool,
+    unprotected: bool,
+    platform_impl: impl PlatformImpl + 'static,
+) -> UniqueRef<Platform>
+```
+
+Creates a `DefaultPlatform`-backed platform that **transfers foreground task
+ownership** to a Rust `PlatformImpl` trait object. Background tasks (thread
+pool) are still handled by `DefaultPlatform`.
+
+Use this when you need to integrate V8's foreground tasks with your own event
+loop (e.g., tokio, async-std, a custom reactor).
+
+- `unprotected` — Pass `true` to disable thread-isolated allocations (same
+  semantics as `new_unprotected_default_platform`). Required when isolates
+  may be created on threads other than the one that called `V8::initialize`.
+
+```rust
+struct MyPlatform;
+
+impl v8::PlatformImpl for MyPlatform {
+    fn post_task(&self, _isolate_ptr: *mut std::ffi::c_void, task: v8::Task) {
+        // Schedule on your event loop; must call task.run() on the isolate thread.
+        task.run();
+    }
+}
+
+let platform = v8::new_custom_platform(0, false, false, MyPlatform).make_shared();
+v8::V8::initialize_platform(platform);
+```
+
+---
+
+## `make_shared` / `SharedRef<Platform>`
+
+`UniqueRef<Platform>` (returned by all constructors) can be converted to a
+ref-counted `SharedRef<Platform>` via `.make_shared()`. `initialize_platform`
+consumes a `SharedRef<Platform>`, and `get_current_platform()` returns a
+clone of it.
+
+```rust
+let platform: v8::UniqueRef<v8::Platform> = v8::new_default_platform(0, false);
+let shared: v8::SharedRef<v8::Platform> = platform.make_shared();
+```
+
+---
+
+## Runtime platform methods
+
+These methods are called by the embedder after initialization, not during
+setup.
+
+### `Platform::pump_message_loop`
+
+```rust
+pub fn pump_message_loop(
+    platform: &SharedRef<Self>,
+    isolate: &Isolate,
+    wait_for_work: bool,
+) -> bool
+```
+
+Runs one round of the message loop for the given isolate. Returns `true` if at
+least one task was executed. If `wait_for_work` is `false` (the default), the
+call returns immediately when there are no pending tasks.
+
+Must be called from the isolate's foreground thread.
+
+---
+
+### `Platform::run_idle_tasks`
+
+```rust
+pub fn run_idle_tasks(
+    platform: &SharedRef<Self>,
+    isolate: &Isolate,
+    idle_time_in_seconds: f64,
+)
+```
+
+Runs pending idle tasks for the isolate for up to `idle_time_in_seconds`
+seconds. Only relevant when the platform was created with
+`idle_task_support = true`.
+
+---
+
+## `PlatformImpl` trait
+
+```rust
+pub trait PlatformImpl: Send + Sync {
+    fn post_task(&self, isolate_ptr: *mut std::ffi::c_void, task: Task);
+    fn post_non_nestable_task(&self, isolate_ptr: *mut std::ffi::c_void, task: Task);
+    fn post_delayed_task(
+        &self,
+        isolate_ptr: *mut std::ffi::c_void,
+        task: Task,
+        delay_in_seconds: f64,
+    );
+    fn post_non_nestable_delayed_task(
+        &self,
+        isolate_ptr: *mut std::ffi::c_void,
+        task: Task,
+        delay_in_seconds: f64,
+    );
+    fn post_idle_task(&self, isolate_ptr: *mut std::ffi::c_void, task: IdleTask);
+}
+```
+
+Implement this trait to receive V8 foreground tasks from `new_custom_platform`.
+All methods have default implementations that run the task synchronously
+(immediately). Override the methods you need to schedule work asynchronously.
+
+Implementations must be `Send + Sync` because callbacks can fire from any
+thread.
+
+<Tip>
+  The `isolate_ptr` argument is a raw pointer to the C++ `v8::Isolate`. You
+  can use it as a map key to route tasks to the correct event loop when
+  hosting multiple isolates.
+</Tip>
+
+### tokio example
+
+```rust
+use std::time::Duration;
+
+struct TokioPlatform;
+
+impl v8::PlatformImpl for TokioPlatform {
+    fn post_task(&self, _isolate_ptr: *mut std::ffi::c_void, task: v8::Task) {
+        tokio::spawn(async move { task.run() });
+    }
+
+    fn post_delayed_task(
+        &self,
+        _isolate_ptr: *mut std::ffi::c_void,
+        task: v8::Task,
+        delay_in_seconds: f64,
+    ) {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(delay_in_seconds)).await;
+            task.run();
+        });
+    }
+}
+```
+
+---
+
+## `Task`
+
+```rust
+pub struct Task(*mut std::ffi::c_void);
+```
+
+A V8 foreground task transferred from C++ to Rust. Ownership is taken from V8
+when `PlatformImpl::post_task` (or a related method) is called.
+
+The embedder **must** call `task.run()` on the isolate's foreground thread. If
+dropped without calling `run`, the task is destroyed without executing.
+
+```rust
+impl Task {
+    pub fn run(self)  // Consumes self; runs then deletes the C++ task.
+}
+```
+
+`Task` is `Send`, so it can be transferred to another thread before being run.
+
+---
+
+## `IdleTask`
+
+```rust
+pub struct IdleTask(*mut std::ffi::c_void);
+```
+
+Like `Task`, but accepts a deadline when run:
+
+```rust
+impl IdleTask {
+    /// `deadline_in_seconds` — absolute time (seconds) by which the task should finish.
+    pub fn run(self, deadline_in_seconds: f64)
+}
+```
+
+`IdleTask` is `Send`.
+
+---
+
+## Choosing a platform variant
+
+| Scenario | Recommended constructor |
+|---|---|
+| Standard embedded use (main thread init) | `new_default_platform` |
+| Tests / threads spawned before V8 init | `new_unprotected_default_platform` |
+| No background threads allowed | `new_single_threaded_default_platform` |
+| Custom async event loop (tokio, etc.) | `new_custom_platform` |

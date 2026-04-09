@@ -1,0 +1,134 @@
+---
+title: "Function Callbacks"
+description: "Expose Rust functions to JavaScript using function templates and callbacks."
+---
+
+rusty_v8 lets you expose Rust functions to JavaScript via callbacks. You define a Rust function with the right signature, wrap it in a `FunctionTemplate`, and attach it to the global object or any other JavaScript object.
+
+## Callback signature
+
+Every Rust function exposed to JavaScript must have this exact signature:
+
+```rust
+fn my_callback(
+  scope: &mut v8::PinScope,
+  args: v8::FunctionCallbackArguments,
+  mut retval: v8::ReturnValue,
+) {
+  // implementation
+}
+```
+
+- `scope` — the active handle scope; use it to create new V8 values
+- `args` — the JavaScript arguments passed to the function
+- `retval` — set the return value here
+
+## Working example
+
+This example from the `process` example exposes a `log` function to JavaScript:
+
+```rust process.rs
+fn log_callback(
+  scope: &mut v8::PinScope,
+  args: v8::FunctionCallbackArguments,
+  mut _retval: v8::ReturnValue,
+) {
+  let message = args
+    .get(0)
+    .to_string(scope)
+    .unwrap()
+    .to_rust_string_lossy(scope);
+
+  println!("Logged: {message}");
+}
+```
+
+## Attaching a callback to the global object
+
+<Steps>
+  <Step title="Create a FunctionTemplate">
+    ```rust
+    let log_fn = v8::FunctionTemplate::new(scope, log_callback);
+    ```
+  </Step>
+  <Step title="Create a global ObjectTemplate and set the function on it">
+    ```rust
+    let global = v8::ObjectTemplate::new(scope);
+    global.set(
+      v8::String::new(scope, "log").unwrap().into(),
+      log_fn.into(),
+    );
+    ```
+  </Step>
+  <Step title="Pass the global template when creating the Context">
+    ```rust
+    let context = v8::Context::new(
+      scope,
+      v8::ContextOptions {
+        global_template: Some(global),
+        ..Default::default()
+      },
+    );
+    let scope = &v8::ContextScope::new(scope, context);
+    ```
+  </Step>
+  <Step title="Call from JavaScript">
+    Now JavaScript running in this context can call `log("hello")` and it will invoke your Rust function.
+
+    ```rust
+    let code = v8::String::new(scope, "log('hello from JS')").unwrap();
+    let script = v8::Script::compile(scope, code, None).unwrap();
+    script.run(scope);
+    // prints: Logged: hello from JS
+    ```
+  </Step>
+</Steps>
+
+## Accessing arguments
+
+Use `args.get(index)` to retrieve arguments. Indices are 0-based. The result is a `Local<Value>`:
+
+```rust
+fn add_callback(
+  scope: &mut v8::PinScope,
+  args: v8::FunctionCallbackArguments,
+  mut retval: v8::ReturnValue,
+) {
+  let a = args.get(0).number_value(scope).unwrap_or(0.0);
+  let b = args.get(1).number_value(scope).unwrap_or(0.0);
+  let sum = v8::Number::new(scope, a + b);
+  retval.set(sum.into());
+}
+```
+
+<Note>
+  `args.length()` returns the number of arguments passed. Accessing an index beyond `length()` returns `undefined`, not a panic.
+</Note>
+
+## Returning values
+
+Set the return value using `retval.set(value)`. Common shortcuts:
+
+```rust
+retval.set(v8::Number::new(scope, 42.0).into());  // return a number
+retval.set(v8::String::new(scope, "ok").unwrap().into()); // return a string
+retval.set_bool(true);     // return a boolean
+retval.set_null();         // return null
+retval.set_undefined();    // return undefined
+retval.set_int32(42);      // return an integer without allocating
+retval.set_double(3.14);   // return a double without allocating
+```
+
+## Accessing `this` and other info
+
+```rust
+fn my_method(
+  scope: &mut v8::PinScope,
+  args: v8::FunctionCallbackArguments,
+  mut retval: v8::ReturnValue,
+) {
+  let this = args.this();       // the receiver object
+  let data = args.data();       // associated data set on the template
+  let is_new = args.is_construct_call(); // true if called as `new Foo()`
+}
+```

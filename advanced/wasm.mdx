@@ -1,0 +1,184 @@
+---
+title: "WebAssembly"
+description: "Compile and run WebAssembly modules using rusty_v8."
+---
+
+rusty_v8 exposes V8's full WebAssembly API, letting you compile, cache, and stream Wasm modules from Rust. The `WasmModuleObject`, `CompiledWasmModule`, and `WasmStreaming` types are the main building blocks.
+
+## Running WebAssembly from JavaScript
+
+The simplest approach is to pass Wasm bytes through a JavaScript snippet that uses the standard `WebAssembly` global. V8 compiles and instantiates the module through the normal JS pipeline.
+
+```rust
+fn main() {
+  let platform = v8::new_default_platform(0, false).make_shared();
+  v8::V8::initialize_platform(platform);
+  v8::V8::initialize();
+
+  {
+    let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+    v8::scope!(let handle_scope, isolate);
+    let context = v8::Context::new(handle_scope, Default::default());
+    let scope = &v8::ContextScope::new(handle_scope, context);
+
+    // Binary format for: (func (export "add") (param i32 i32) (result i32)
+    //   get_local 0
+    //   get_local 1
+    //   i32.add)
+    let c_source = r#"
+      let bytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01,
+        0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07,
+        0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01,
+        0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b
+      ]);
+      let module = new WebAssembly.Module(bytes);
+      let instance = new WebAssembly.Instance(module);
+      instance.exports.add(3, 4);
+    "#;
+
+    let source = v8::String::new(scope, c_source).unwrap();
+    let script = v8::Script::compile(scope, source, None).unwrap();
+    let result = script.run(scope).unwrap();
+
+    let result = result.to_uint32(scope).unwrap();
+    println!("3 + 4 = {}", result.value()); // 3 + 4 = 7
+  }
+
+  unsafe { v8::V8::dispose(); }
+  v8::V8::dispose_platform();
+}
+```
+
+## Compiling Directly with `WasmModuleObject`
+
+You can compile Wasm bytes directly in Rust using `WasmModuleObject::compile`, bypassing the JavaScript API entirely.
+
+<Steps>
+  <Step title="Compile the wire bytes">
+    Pass raw Wasm bytes to `WasmModuleObject::compile`. This returns a `Local<WasmModuleObject>` on success, or `None` if compilation fails.
+
+    ```rust
+    let wasm_bytes: &[u8] = &[
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01,
+      0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07,
+      0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01,
+      0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+    ];
+
+    let module = v8::WasmModuleObject::compile(scope, wasm_bytes)
+      .expect("Wasm compilation failed");
+    ```
+  </Step>
+
+  <Step title="Extract a CompiledWasmModule for caching">
+    `CompiledWasmModule` is a serializable, `Send + Sync` handle to the compiled bytecode. You can store it across isolates or serialize it to disk.
+
+    ```rust
+    let compiled = module.get_compiled_module();
+
+    // Access the raw wire bytes that produced this module.
+    let wire_bytes = compiled.get_wire_bytes_ref();
+
+    // Read back the source URL if one was set during streaming.
+    let url = compiled.source_url();
+    ```
+  </Step>
+
+  <Step title="Recreate a WasmModuleObject from a CompiledWasmModule">
+    Reconstruct a `WasmModuleObject` in any isolate without recompiling:
+
+    ```rust
+    let module_obj =
+      v8::WasmModuleObject::from_compiled_module(scope, &compiled)
+        .expect("Failed to recreate WasmModuleObject");
+    ```
+  </Step>
+</Steps>
+
+## Streaming Compilation with `WasmStreaming`
+
+`WasmStreaming` enables V8 to begin compiling a module before all bytes have been received — the same mechanism used by `WebAssembly.compileStreaming` in browsers.
+
+<Note>
+  To use streaming compilation you must install a `WasmStreamingCallback` on the isolate before receiving any calls from JavaScript's `WebAssembly.compileStreaming`.
+</Note>
+
+```rust
+use v8::WasmStreaming;
+
+// The callback receives a WasmStreaming<false> handle and a response value
+// from JavaScript (e.g. a Promise<Response> when called from the browser API).
+fn streaming_callback(
+  scope: &mut v8::HandleScope,
+  _response: v8::Local<v8::Value>,
+  mut streaming: WasmStreaming<false>,
+) {
+  let wasm_bytes: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01,
+    0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07,
+    0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01,
+    0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+  ];
+
+  // Optionally set the source URL before finishing.
+  streaming.set_url("wasm://add-module");
+
+  // Feed bytes in chunks (here all at once).
+  streaming.on_bytes_received(wasm_bytes);
+
+  // Signal that no more bytes are coming.
+  streaming.finish();
+}
+```
+
+### Serving cached bytes during streaming
+
+If you have a previously serialized `CompiledWasmModule`, you can skip recompilation by calling `set_has_compiled_module_bytes` before `finish`:
+
+```rust
+fn streaming_with_cache(
+  mut streaming: WasmStreaming<false>,
+  wasm_bytes: &[u8],
+  cached_bytes: Option<&[u8]>,
+) {
+  streaming.on_bytes_received(wasm_bytes);
+
+  match cached_bytes {
+    Some(cache) => {
+      // Transition to WasmStreaming<true> — enables the caching callback overload.
+      let streaming = streaming.set_has_compiled_module_bytes();
+      streaming.finish(|mci: &mut v8::ModuleCachingInterface| {
+        // Attempt to use the cached bytes. Returns false on version mismatch.
+        mci.set_cached_compiled_module_bytes(cache);
+      });
+    }
+    None => streaming.finish(),
+  }
+}
+```
+
+### Aborting a streaming compilation
+
+Call `abort` with an optional exception value to reject the associated JavaScript promise:
+
+```rust
+fn abort_streaming(
+  scope: &mut v8::HandleScope,
+  streaming: WasmStreaming<false>,
+) {
+  let msg = v8::String::new(scope, "network error").unwrap();
+  let exception: v8::Local<v8::Value> = msg.into();
+  streaming.abort(Some(exception));
+}
+```
+
+## Key Types Reference
+
+| Type | Description |
+|---|---|
+| `WasmModuleObject` | A JavaScript `WebAssembly.Module` object managed by a V8 isolate |
+| `CompiledWasmModule` | Isolate-independent, serializable compiled module (implements `Send + Sync`) |
+| `WasmStreaming<false>` | Streaming handle before `set_has_compiled_module_bytes` is called |
+| `WasmStreaming<true>` | Streaming handle after signalling a potential cached module is available |
+| `ModuleCachingInterface` | Callback parameter for inspecting wire bytes and supplying cached bytes |
